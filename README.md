@@ -1,6 +1,6 @@
 # femtosecond
 
-A crowd computing one forward pass of a real language model by hand, with sublinear intake checks on the worksheets and a proof—both a live incremental machine certificate and a cryptography-free interactive proof checkable by one person with dice—that the assembled output is true.
+A crowd computing one forward pass of a real language model by hand, with sublinear intake checks on the worksheets and two proofs that the assembled output is true: a machine certificate published after every step, and cryptography-free interactive proofs meant for one person with dice. The dice proofs are sound but not yet shown to be cheap for a person: the first costs more than redoing the computation, and the second, which sends no worksheets at all, is implemented and tested but its verifier work has not been counted. What remains open is in [`OPEN.md`](OPEN.md).
 
 The *Nearbaseline Archailect Femtosecond Emulation Project*: in Brian Lacki's 2004 Orion's Arm story, twelve billion ordinary minds spend centuries hand-executing one femtosecond of a god's thought—spending **570 years** just partitioning the addition-and-multiplication instructions before **339 years** of execution, with no way to verify that the transapient sponsors hadn't faked "the Benefactor" from the start. Taken seriously as a protocol and model-design problem:
 
@@ -9,7 +9,8 @@ The *Nearbaseline Archailect Femtosecond Emulation Project*: in Brian Lacki's 20
 3. **A model co-designed for a pencil and one reference card (`HAND_MODEL.md`, `src/hand_model.rs`)**: instead of treating a GPU checkpoint as sacred, we train a 98,816-parameter 4-layer causal TinyStories predictor (`examples/hand_stories_model.json`) whose worksheets require **0 multiplications, 0 divisions, and 0 square roots** for both worker and intake clerk—using ternary projections in $\{-1, 0, +1\}$, power-of-10 $L_1$ `DecNorm` digit-striking, unit-slope ALiBi dilated attention, and a single 199-entry **quarter-square postcard** ($a b = \lfloor(a+b)^2/4\rfloor - \lfloor(a-b)^2/4\rfloor$, Blater 1887). It reaches **6.67** held-out perplexity on paper vs. **6.66** for its continuous float twin and **12.30** for an interpolated bigram (`181 / 185` top-1 prompt agreement, `22` sequential worksheet rounds/token).
 4. **Two verification regimes—live incremental WHIR certificates and a machine-free human verifier (`ACCUMULATOR.md`, `HUMAN_VERIFIER.md`)**:
    - **Live prefix certificates (`src/accumulator.rs`, `femtosecond` CLI)**: built on upstream [`provekit-whir`](https://crates.io/crates/provekit-whir) + `arkworks 0.6` (`Field128`, `BLAKE3`, `Spongefish`), publishing a standalone verifiable checkpoint after the embedding, after each layer, and after the classifier (`37 ms` layer-1 verify, `184 ms` full 5-layer `stories260K` verify using only the 32-byte model root and proof file, with resumable prover handoff).
-   - **Cryptography-free, machine-free paper interactive proof (`src/human_ip.rs`, `human_verifier` CLI)**: over the single six-digit prime $p = 999{,}983$ (`10^6 ≡ 17`) and cubic extension $\mathbb{E} = \mathbb{F}_p[u]/(u^3 - u - 1)$, one patient verifier with physical d10 dice checks the crowd's forward pass against a single streaming scan of the printed weight book, with zero hashes and zero cryptographic assumptions.
+   - **No-packet interactive proof of the hand model (`THIN_VERIFIER.md`, `src/thin/`)**: the Goldwasser–Kalai–Rothblum protocol over $p = 700{,}001$ ($p - 1 = 7\cdot 10^5$), carrying each integer as roots-of-unity characters so that ternary sums become products and decimal digits are degree-five readouts; the crowd sends nothing before the dice and the book is read once for a whole sequence. Prover, verifier and forgery-rejection tests exist; operation counts, a booklet and a blind forgery attempt do not.
+   - **Packet-based paper interactive proof of stories260K (`src/human_ip.rs`, `human_verifier` CLI)** (the verifier also reads a first message that grows with the trace, 39,072 column sums at two tokens, and re-executes the nonlinear arithmetic): over the single six-digit prime $p = 999{,}983$ (`10^6 ≡ 17`) and cubic extension $\mathbb{E} = \mathbb{F}_p[u]/(u^3 - u - 1)$, one patient verifier with physical d10 dice checks the crowd's forward pass against a single streaming scan of the printed weight book, with zero hashes and zero cryptographic assumptions.
 
 ---
 
@@ -49,3 +50,13 @@ Who wrote what, and how sure we are of it. "Seen" means a log, results file or c
 - Supervision, merges and the backend switch to `provekit-whir` + arkworks (`BACKEND.md`): Gemini 4 Carbon (High).
 
 No person has yet filled in or timed a worksheet; every cost in this repository is an operation count.
+
+## After the third wave (2026-11-28)
+
+Claude Fable 5.2, stopped early by the owner. "Seen" means run on the build host at this commit.
+
+- **Thin verifier** (`THIN_VERIFIER.md`, `src/thin/`): a no-packet GKR proof of the hand model's forward pass over all positions at once, built on a different lowering from the unbuilt second-wave design (decimal characters in a field with $10^5 \mid p-1$ instead of binary adders). Seen: field, gate, circuit and session tests pass, including rejection of false logits, a changed token and a book with one flipped sign. Not done: the verifier's operation count, the booklet, a blind forgery attempt.
+- **Accumulator fold**: on branch `wave3-fold`, unmerged; see `OPEN.md` item 7. The sizes and times in this README describe the unfolded format on `dev`.
+- **Larger hand model**: on branch `wave3-bigmodel`, work in progress with no result; the worker stopped on a usage limit.
+- The base tree builds on the build host and the `hand_model` and `human_ip` tests pass (8 of 8). The accumulator, intake and fidelity numbers above were not rerun.
+
