@@ -18,6 +18,7 @@ Checked on 2026-11-27. Per `README.md` and `TERMINAL.md`, quoted posts in `sourc
 7. **Shuming Ma et al. (2024)**, *"The Era of 1-bit LLMs: All Large Language Models are in 1.58 Bits"*, `arXiv:2402.17764v1` (8 pages) — **read in full**.
 8. **Ronen Eldan and Yuanzhi Li (2023)**, *"TinyStories: How Small Can Language Models Be and Still Speak Coherent English?"*, `arXiv:2305.07759v2` (27 pages) — **read in full**, along with the model card and `stories260K/readme.md` of Andrej Karpathy's `karpathy/tinyllamas` repository (**read in full**).
 9. **Denis Roegel (2017)**, *"A reconstruction of the Mathematical Tables Project's tables of the exponential function $\exp(x)$ (1939)"*, LORIA Research Report `hal-01615063` — **prose text and bibliography (pp. 1–19) read in full**; the remaining ~530 pages of reconstructed numerical tables were not read line by line.
+10. **Hadas Zeilberger, Binyi Chen, and Ben Fisch (2023 / CRYPTO 2024)**, *"BaseFold: Efficient Field-Agnostic Polynomial Commitment Schemes from Foldable Codes"*, `ePrint 2023/1705` (51 pages, including Appendices A–E) — **read in full**.
 
 ---
 
