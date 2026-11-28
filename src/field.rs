@@ -19,7 +19,7 @@ pub const OMEGA_32: u128 = 15_474_958_529_762_677_062_576_041_316_743_533_903;
 pub const TWO_ADICITY: u32 = 32;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default, Debug)]
-pub struct Fp(pub u128);
+pub struct Fp(u128);
 
 #[inline]
 fn mul_u128_wide(a: u128, b: u128) -> (u128, u128) {
@@ -72,9 +72,25 @@ impl Fp {
     pub const ZERO: Self = Self(0);
     pub const ONE: Self = Self(1);
 
+    /// Raw canonical representative in `0..MODULUS`.
+    #[inline]
+    pub const fn raw(self) -> u128 {
+        self.0
+    }
+
+    /// Checked canonical constructor rejecting any integer `>= MODULUS`.
+    #[inline]
+    pub fn from_canonical(v: u128) -> Result<Self, &'static str> {
+        if v >= MODULUS {
+            return Err("non-canonical Fp element");
+        }
+        Ok(Self(v))
+    }
+
+    /// Panicking canonical constructor for compile-time or invariant-checked constants.
     #[inline]
     pub const fn new_canonical(v: u128) -> Self {
-        debug_assert!(v < MODULUS);
+        assert!(v < MODULUS, "Fp::new_canonical out of range");
         Self(v)
     }
 
@@ -154,9 +170,16 @@ impl Fp {
         acc
     }
 
+    pub fn checked_inv(self) -> Option<Self> {
+        if self.0 == 0 {
+            None
+        } else {
+            Some(self.pow(MODULUS - 2))
+        }
+    }
+
     pub fn inv(self) -> Self {
-        assert!(self.0 != 0, "division by zero in Fp");
-        self.pow(MODULUS - 2)
+        self.checked_inv().expect("division by zero in Fp")
     }
 
     /// Primitive `2^log2_n`-th root of unity in `F_p` (`log2_n <= 32`).
@@ -233,25 +256,133 @@ impl MulAssign for Fp {
     }
 }
 
-/// Montgomery's batch inversion in `3(n - 1)` multiplications and 1 inversion.
-pub fn batch_invert(vals: &mut [Fp]) {
+/// Checked Montgomery batch inversion in `3(n - 1)` multiplications and 1 inversion.
+/// Returns `Err` without panicking if any input element is zero.
+pub fn try_batch_invert(vals: &mut [Fp]) -> Result<(), &'static str> {
     let n = vals.len();
     if n == 0 {
-        return;
+        return Ok(());
     }
     let mut prefix = Vec::with_capacity(n);
     let mut acc = Fp::ONE;
     for &v in vals.iter() {
-        assert!(v != Fp::ZERO, "zero in batch_invert");
+        if v == Fp::ZERO {
+            return Err("zero denominator in batch_invert");
+        }
         prefix.push(acc);
         acc *= v;
     }
-    let mut inv_acc = acc.inv();
+    let mut inv_acc = acc.checked_inv().ok_or("zero product in batch_invert")?;
     for i in (0..n).rev() {
         let orig = vals[i];
         vals[i] = prefix[i] * inv_acc;
         inv_acc *= orig;
     }
+    Ok(())
+}
+
+/// Montgomery's batch inversion in `3(n - 1)` multiplications and 1 inversion.
+pub fn batch_invert(vals: &mut [Fp]) {
+    try_batch_invert(vals).expect("zero in batch_invert");
+}
+
+/// Evaluate `\widetilde{[0 <= x < bound]}(r_0, ..., r_{k-1})` in `O(k)` field operations,
+/// where `r_0` is the LSB and `r_{k-1}` is the MSB (`bound <= 2^k`).
+pub fn eval_lt_bound_mle(r: &[Fp], bound: usize) -> Fp {
+    let k = r.len();
+    assert!(k < usize::BITS as usize);
+    let cap = 1usize << k;
+    assert!(bound <= cap);
+    if bound == cap {
+        return Fp::ONE;
+    }
+    if bound == 0 {
+        return Fp::ZERO;
+    }
+    // Walk from MSB down to LSB maintaining `prefix_eq = \prod_{q > m} eq(r_q, (bound >> q) & 1)`.
+    let mut prefix_eq = Fp::ONE;
+    let mut acc = Fp::ZERO;
+    for m in (0..k).rev() {
+        let bit = (bound >> m) & 1;
+        if bit == 1 {
+            acc += prefix_eq * (Fp::ONE - r[m]);
+            prefix_eq *= r[m];
+        } else {
+            prefix_eq *= Fp::ONE - r[m];
+        }
+    }
+    acc
+}
+
+/// Evaluate the exact multilinear extension of the causal lower-triangular mask
+/// `M(j, t) = [0 <= j <= t < seq_len_t]` at `(r_j, r_t)` (`r_j.len() == r_t.len() == k`,
+/// `seq_len_t <= 2^k`) in `O(k)` field operations via a 4-state MSB-to-LSB bit automaton.
+pub fn eval_causal_mask_mle(r_j: &[Fp], r_t: &[Fp], seq_len_t: usize) -> Fp {
+    let k = r_j.len();
+    assert_eq!(r_t.len(), k);
+    let cap = 1usize << k;
+    assert!(seq_len_t <= cap);
+    if seq_len_t == 0 {
+        return Fp::ZERO;
+    }
+    // Automaton states over prefix bits `k-1 .. m`:
+    //   s_eq_eq: j_pref == t_pref AND t_pref == T_pref  (only exists when T < 2^k)
+    //   s_lt_eq: j_pref <  t_pref AND t_pref == T_pref
+    //   s_eq_lt: j_pref == t_pref AND t_pref <  T_pref
+    //   s_lt_lt: j_pref <  t_pref AND t_pref <  T_pref
+    let (mut s_eq_eq, mut s_lt_eq, mut s_eq_lt, mut s_lt_lt) = if seq_len_t == cap {
+        (Fp::ZERO, Fp::ZERO, Fp::ONE, Fp::ZERO)
+    } else {
+        (Fp::ONE, Fp::ZERO, Fp::ZERO, Fp::ZERO)
+    };
+
+    for m in (0..k).rev() {
+        let rj1 = r_j[m];
+        let rj0 = Fp::ONE - rj1;
+        let rt1 = r_t[m];
+        let rt0 = Fp::ONE - rt1;
+
+        let w00 = rj0 * rt0;
+        let w01 = rj0 * rt1;
+        let w11 = rj1 * rt1;
+        let w_eq = w00 + w11; // b_j == b_t
+        let w_any = Fp::ONE;  // sum_{b_j, b_t in {0,1}} w_{b_j, b_t} == (rj0+rj1)(rt0+rt1) == 1
+
+        let t_bit = if seq_len_t == cap { 0 } else { (seq_len_t >> m) & 1 };
+
+        let (mut n_eq_eq, mut n_lt_eq, mut n_eq_lt, mut n_lt_lt) =
+            (Fp::ZERO, Fp::ZERO, Fp::ZERO, Fp::ZERO);
+
+        // Transitions from `t_pref < T_pref` (`s_eq_lt`, `s_lt_lt`): `t` stays `< T` for any `b_t`.
+        n_eq_lt += s_eq_lt * w_eq;
+        n_lt_lt += s_eq_lt * w01 + s_lt_lt * w_any;
+
+        // Transitions from `t_pref == T_pref` (`s_eq_eq`, `s_lt_eq`):
+        if seq_len_t < cap {
+            if t_bit == 1 {
+                // b_t == 0 moves to `t < T`; b_t == 1 stays at `t == T`.
+                // When b_t == 0: from s_eq_eq, only b_j == 0 keeps j <= t (gives j == t, i.e. w00);
+                // from s_lt_eq, either b_j in {0, 1} keeps j < t (weight (rj0 + rj1) * rt0 == rt0).
+                n_eq_lt += s_eq_eq * w00;
+                n_lt_lt += s_lt_eq * rt0;
+                // When b_t == 1: from s_eq_eq, b_j == 0 -> lt_eq (w01), b_j == 1 -> eq_eq (w11);
+                // from s_lt_eq, either b_j -> lt_eq (rt1).
+                n_eq_eq += s_eq_eq * w11;
+                n_lt_eq += s_eq_eq * w01 + s_lt_eq * rt1;
+            } else {
+                // t_bit == 0: b_t == 1 exceeds T (rejected); b_t == 0 stays at `t == T`.
+                n_eq_eq += s_eq_eq * w00;
+                n_lt_eq += s_lt_eq * rt0;
+            }
+        }
+
+        s_eq_eq = n_eq_eq;
+        s_lt_eq = n_lt_eq;
+        s_eq_lt = n_eq_lt;
+        s_lt_lt = n_lt_lt;
+    }
+
+    s_eq_lt + s_lt_lt
 }
 
 /// Evaluate `eq(r, x) = \prod_{j=0}^{d-1} (r_j x_j + (1 - r_j)(1 - x_j))`.
@@ -392,5 +523,53 @@ mod tests {
         let mut roundtrip = coeffs;
         monomial_coeffs_to_evals(&mut roundtrip);
         assert_eq!(roundtrip, evals);
+    }
+
+    #[test]
+    fn canonical_bounds_and_mask_mles_exact() {
+        assert!(Fp::from_canonical(MODULUS).is_err());
+        assert!(Fp::from_canonical(u128::MAX).is_err());
+        assert_eq!(Fp::from_canonical(MODULUS - 1).unwrap().raw(), MODULUS - 1);
+        assert!(Fp::ZERO.checked_inv().is_none());
+
+        // Check `eval_lt_bound_mle` and `eval_causal_mask_mle` against brute-force `eval_mle`.
+        let k = 4usize;
+        let n = 1usize << k;
+        let r_j = vec![
+            Fp::from_u64(17),
+            Fp::from_i64(-43),
+            Fp::from_u64(901),
+            Fp::from_i64(-777),
+        ];
+        let r_t = vec![
+            Fp::from_i64(-12),
+            Fp::from_u64(88),
+            Fp::from_u64(654),
+            Fp::from_i64(-321),
+        ];
+        let mut r_jt = r_j.clone();
+        r_jt.extend_from_slice(&r_t);
+
+        for bound in [0usize, 1, 5, 8, 13, 16] {
+            let tbl: Vec<Fp> = (0..n)
+                .map(|x| if x < bound { Fp::ONE } else { Fp::ZERO })
+                .collect();
+            assert_eq!(eval_lt_bound_mle(&r_j, bound), eval_mle(&tbl, &r_j));
+
+            let mut causal = vec![Fp::ZERO; n * n];
+            for t in 0..n {
+                for j in 0..n {
+                    if j <= t && t < bound {
+                        causal[t * n + j] = Fp::ONE;
+                    }
+                }
+            }
+            assert_eq!(
+                eval_causal_mask_mle(&r_j, &r_t, bound),
+                eval_mle(&causal, &r_jt),
+                "causal mask MLE mismatch at bound={}",
+                bound
+            );
+        }
     }
 }

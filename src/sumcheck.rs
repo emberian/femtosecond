@@ -212,6 +212,397 @@ pub fn verify_matmul_sumcheck(
     })
 }
 
+/// Prove `Z = A * B^T` (`Z[i, j] = \sum_{u=0}^{K-1} A[i, u] * B[j, u]`) at `(r_n, r_m)` where:
+/// - `A` is row-major `M x K` (`index = i * K + u`, low bits `u`, high bits `i`),
+/// - `B` is row-major `N x K` (`index = j * K + u`, low bits `u`, high bits `j`),
+/// - `Z` is row-major `M x N` (`index = i * N + j`, low bits `j` = `r_n`, high bits `i` = `r_m`).
+///
+/// Directly matches Llama-2 projections `X[t, k] * W[o, k]` and attention `Q[t, r] * K[j, r]`
+/// in `O(M*K + N*K)` ops with zero matrix transposes!
+pub fn prove_rowdot_matmul_sumcheck(
+    a_row_major: &[Fp],
+    b_row_major: &[Fp],
+    m: usize,
+    k: usize,
+    n: usize,
+    r_m: &[Fp],
+    r_n: &[Fp],
+    transcript: &mut Transcript,
+) -> (MatmulSumcheckProof, Vec<Fp>) {
+    assert!(m.is_power_of_two() && k.is_power_of_two() && n.is_power_of_two());
+    assert_eq!(a_row_major.len(), m * k);
+    assert_eq!(b_row_major.len(), n * k);
+    assert_eq!(1usize << r_m.len(), m);
+    assert_eq!(1usize << r_n.len(), n);
+
+    let eq_m = build_eq_table(r_m);
+    let mut a_vec = vec![Fp::ZERO; k];
+    for i in 0..m {
+        let w = eq_m[i];
+        let row = &a_row_major[i * k..(i + 1) * k];
+        for u in 0..k {
+            a_vec[u] += w * row[u];
+        }
+    }
+
+    let eq_n = build_eq_table(r_n);
+    let mut b_vec = vec![Fp::ZERO; k];
+    for j in 0..n {
+        let w = eq_n[j];
+        let row = &b_row_major[j * k..(j + 1) * k];
+        for u in 0..k {
+            b_vec[u] += w * row[u];
+        }
+    }
+
+    let log_k = k.trailing_zeros() as usize;
+    let mut rounds = Vec::with_capacity(log_k);
+    let mut r_k = vec![Fp::ZERO; log_k];
+
+    for bit in (0..log_k).rev() {
+        let half = 1usize << bit;
+        let mut y0 = Fp::ZERO;
+        let mut y1 = Fp::ZERO;
+        let mut y2 = Fp::ZERO;
+        for u in 0..half {
+            let a0 = a_vec[u];
+            let a1 = a_vec[u + half];
+            let b0 = b_vec[u];
+            let b1 = b_vec[u + half];
+            y0 += a0 * b0;
+            y1 += a1 * b1;
+            let a2 = a1 + a1 - a0;
+            let b2 = b1 + b1 - b0;
+            y2 += a2 * b2;
+        }
+        let poly = QuadPoly { y0, y1, y2 };
+        transcript.absorb_fp_slice(b"rowdot.sc", &poly.to_fp_array());
+        rounds.push(poly);
+
+        let r = transcript.squeeze_fp(b"rowdot.r");
+        r_k[bit] = r;
+        let one_minus_r = Fp::ONE - r;
+        for u in 0..half {
+            a_vec[u] = a_vec[u] * one_minus_r + a_vec[u + half] * r;
+            b_vec[u] = b_vec[u] * one_minus_r + b_vec[u + half] * r;
+        }
+        a_vec.truncate(half);
+        b_vec.truncate(half);
+    }
+
+    let a_eval = a_vec[0];
+    let b_eval = b_vec[0];
+    transcript.absorb_fp(b"rowdot.a_eval", a_eval);
+    transcript.absorb_fp(b"rowdot.b_eval", b_eval);
+
+    (
+        MatmulSumcheckProof {
+            rounds,
+            a_eval,
+            b_eval,
+        },
+        r_k,
+    )
+}
+
+pub fn verify_rowdot_matmul_sumcheck(
+    claimed_z_eval: Fp,
+    log_k: usize,
+    r_m: &[Fp],
+    r_n: &[Fp],
+    proof: &MatmulSumcheckProof,
+    transcript: &mut Transcript,
+) -> Result<MatmulReducedClaims, &'static str> {
+    if proof.rounds.len() != log_k {
+        return Err("rowdot matmul sumcheck round count mismatch");
+    }
+    let mut cur_sum = claimed_z_eval;
+    let mut r_k = vec![Fp::ZERO; log_k];
+
+    for (step, poly) in proof.rounds.iter().enumerate() {
+        if poly.y0 + poly.y1 != cur_sum {
+            return Err("rowdot matmul sumcheck round sum failed");
+        }
+        transcript.absorb_fp_slice(b"rowdot.sc", &poly.to_fp_array());
+        let r = transcript.squeeze_fp(b"rowdot.r");
+        let bit = log_k - 1 - step;
+        r_k[bit] = r;
+        cur_sum = poly.eval(r);
+    }
+
+    transcript.absorb_fp(b"rowdot.a_eval", proof.a_eval);
+    transcript.absorb_fp(b"rowdot.b_eval", proof.b_eval);
+
+    if proof.a_eval * proof.b_eval != cur_sum {
+        return Err("rowdot matmul sumcheck final product mismatch");
+    }
+
+    let mut a_point = Vec::with_capacity(r_k.len() + r_m.len());
+    a_point.extend_from_slice(&r_k);
+    a_point.extend_from_slice(r_m);
+
+    let mut b_point = Vec::with_capacity(r_k.len() + r_n.len());
+    b_point.extend_from_slice(&r_k);
+    b_point.extend_from_slice(r_n);
+
+    Ok(MatmulReducedClaims {
+        r_k,
+        a_point,
+        a_eval: proof.a_eval,
+        b_point,
+        b_eval: proof.b_eval,
+    })
+}
+
+/// Affine linear combination `c_0 + \sum_s coeff_s * col[idx_s]` over columns of the same hypercube `{0, 1}^d`.
+#[derive(Clone, Debug)]
+pub struct AffineExpr {
+    pub constant: Fp,
+    pub terms: Vec<(Fp, usize)>,
+}
+
+impl AffineExpr {
+    pub fn zero() -> Self {
+        Self {
+            constant: Fp::ZERO,
+            terms: Vec::new(),
+        }
+    }
+
+    pub fn constant(c: Fp) -> Self {
+        Self {
+            constant: c,
+            terms: Vec::new(),
+        }
+    }
+
+    pub fn col(col_idx: usize) -> Self {
+        Self {
+            constant: Fp::ZERO,
+            terms: vec![(Fp::ONE, col_idx)],
+        }
+    }
+
+    pub fn scaled_col(coeff: Fp, col_idx: usize) -> Self {
+        Self {
+            constant: Fp::ZERO,
+            terms: vec![(coeff, col_idx)],
+        }
+    }
+
+    pub fn add_const(mut self, c: Fp) -> Self {
+        self.constant += c;
+        self
+    }
+
+    pub fn add_term(mut self, coeff: Fp, col_idx: usize) -> Self {
+        self.terms.push((coeff, col_idx));
+        self
+    }
+
+    #[inline]
+    pub fn eval_at_row(&self, cols: &[Vec<Fp>], row: usize) -> Fp {
+        let mut acc = self.constant;
+        for &(c, idx) in &self.terms {
+            acc += c * cols[idx][row];
+        }
+        acc
+    }
+
+    #[inline]
+    pub fn eval_at_point(&self, col_evals: &[Fp]) -> Fp {
+        let mut acc = self.constant;
+        for &(c, idx) in &self.terms {
+            acc += c * col_evals[idx];
+        }
+        acc
+    }
+}
+
+/// Quadratic gate `A(b) * B(b) + C(b) = 0` shared identically between prover and verifier.
+#[derive(Clone, Debug)]
+pub struct QuadraticGate {
+    pub a: AffineExpr,
+    pub b: AffineExpr,
+    pub c: AffineExpr,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchedCubicProof {
+    pub rounds: Vec<CubicPoly>,
+    pub col_evals: Vec<Fp>,
+}
+
+impl BatchedCubicProof {
+    pub fn serialized_size_bytes(&self) -> usize {
+        4 + self.rounds.len() * 64 + 4 + self.col_evals.len() * 16
+    }
+}
+
+/// Prove `\sum_{b in {0,1}^d} eq(u, b) * \sum_{g=0}^{G-1} \lambda^g (A_g(b) B_g(b) + C_g(b)) = 0`
+/// in a single `d`-round degree-3 sumcheck, folding each distinct column once per round.
+pub fn prove_batched_cubic_zero_check(
+    u_challenge: &[Fp],
+    lambda: Fp,
+    mut cols: Vec<Vec<Fp>>,
+    gates: &[QuadraticGate],
+    transcript: &mut Transcript,
+) -> (BatchedCubicProof, Vec<Fp>) {
+    let d = u_challenge.len();
+    let n = 1usize << d;
+    assert!(!gates.is_empty());
+    for col in &cols {
+        assert_eq!(col.len(), n);
+    }
+
+    let mut gammas = Vec::with_capacity(gates.len());
+    let mut gp = Fp::ONE;
+    for _ in 0..gates.len() {
+        gammas.push(gp);
+        gp *= lambda;
+    }
+
+    let mut eq_tbl = build_eq_table(u_challenge);
+    let mut rounds = Vec::with_capacity(d);
+    let mut r_point = vec![Fp::ZERO; d];
+
+    for bit in (0..d).rev() {
+        let half = 1usize << bit;
+        let mut y0 = Fp::ZERO;
+        let mut y1 = Fp::ZERO;
+        let mut y2 = Fp::ZERO;
+        let mut y3 = Fp::ZERO;
+
+        for idx in 0..half {
+            let e0 = eq_tbl[idx];
+            let e1 = eq_tbl[idx + half];
+            let de = e1 - e0;
+            let e2 = e1 + de;
+            let e3 = e2 + de;
+
+            let mut g0 = Fp::ZERO;
+            let mut g1 = Fp::ZERO;
+            let mut g2 = Fp::ZERO;
+            let mut g3 = Fp::ZERO;
+
+            for (gate, &w) in gates.iter().zip(gammas.iter()) {
+                let a0 = gate.a.eval_at_row(&cols, idx);
+                let a1 = gate.a.eval_at_row(&cols, idx + half);
+                let da = a1 - a0;
+                let a2 = a1 + da;
+                let a3 = a2 + da;
+
+                let b0 = gate.b.eval_at_row(&cols, idx);
+                let b1 = gate.b.eval_at_row(&cols, idx + half);
+                let db = b1 - b0;
+                let b2 = b1 + db;
+                let b3 = b2 + db;
+
+                let c0 = gate.c.eval_at_row(&cols, idx);
+                let c1 = gate.c.eval_at_row(&cols, idx + half);
+                let dc = c1 - c0;
+                let c2 = c1 + dc;
+                let c3 = c2 + dc;
+
+                g0 += w * (a0 * b0 + c0);
+                g1 += w * (a1 * b1 + c1);
+                g2 += w * (a2 * b2 + c2);
+                g3 += w * (a3 * b3 + c3);
+            }
+
+            y0 += e0 * g0;
+            y1 += e1 * g1;
+            y2 += e2 * g2;
+            y3 += e3 * g3;
+        }
+
+        let poly = CubicPoly { y0, y1, y2, y3 };
+        transcript.absorb_fp_slice(b"bcubic.sc", &poly.to_fp_array());
+        rounds.push(poly);
+
+        let r = transcript.squeeze_fp(b"bcubic.r");
+        r_point[bit] = r;
+        let one_minus_r = Fp::ONE - r;
+        for idx in 0..half {
+            eq_tbl[idx] = eq_tbl[idx] * one_minus_r + eq_tbl[idx + half] * r;
+        }
+        eq_tbl.truncate(half);
+        for col in &mut cols {
+            for idx in 0..half {
+                col[idx] = col[idx] * one_minus_r + col[idx + half] * r;
+            }
+            col.truncate(half);
+        }
+    }
+
+    let col_evals: Vec<Fp> = cols.iter().map(|c| c[0]).collect();
+    transcript.absorb_fp_slice(b"bcubic.cols", &col_evals);
+
+    (
+        BatchedCubicProof { rounds, col_evals },
+        r_point,
+    )
+}
+
+pub fn verify_batched_cubic_zero_check(
+    u_challenge: &[Fp],
+    lambda: Fp,
+    num_cols: usize,
+    gates: &[QuadraticGate],
+    proof: &BatchedCubicProof,
+    transcript: &mut Transcript,
+) -> Result<Vec<Fp>, &'static str> {
+    let d = u_challenge.len();
+    if gates.is_empty() || proof.rounds.len() != d || proof.col_evals.len() != num_cols {
+        return Err("batched cubic sumcheck shape mismatch");
+    }
+    for gate in gates {
+        for &(_, idx) in gate
+            .a
+            .terms
+            .iter()
+            .chain(gate.b.terms.iter())
+            .chain(gate.c.terms.iter())
+        {
+            if idx >= num_cols {
+                return Err("gate column index out of bounds");
+            }
+        }
+    }
+
+    let mut cur_sum = Fp::ZERO;
+    let mut r_point = vec![Fp::ZERO; d];
+
+    for (step, poly) in proof.rounds.iter().enumerate() {
+        if poly.y0 + poly.y1 != cur_sum {
+            return Err("batched cubic sumcheck round sum failed");
+        }
+        transcript.absorb_fp_slice(b"bcubic.sc", &poly.to_fp_array());
+        let r = transcript.squeeze_fp(b"bcubic.r");
+        let bit = d - 1 - step;
+        r_point[bit] = r;
+        cur_sum = poly.eval(r);
+    }
+
+    transcript.absorb_fp_slice(b"bcubic.cols", &proof.col_evals);
+
+    let mut gp = Fp::ONE;
+    let mut gate_comb = Fp::ZERO;
+    for gate in gates {
+        let av = gate.a.eval_at_point(&proof.col_evals);
+        let bv = gate.b.eval_at_point(&proof.col_evals);
+        let cv = gate.c.eval_at_point(&proof.col_evals);
+        gate_comb += gp * (av * bv + cv);
+        gp *= lambda;
+    }
+
+    let eq_val = eval_eq(u_challenge, &r_point);
+    if eq_val * gate_comb != cur_sum {
+        return Err("batched cubic sumcheck terminal check failed");
+    }
+    Ok(r_point)
+}
+
 /// Degree-3 sumcheck proof for `\sum_{b in {0,1}^d} eq(u, b) * (A(b) * B(b) + C(b)) = claimed_sum`.
 /// Because `eq` has degree 1 and `A * B + C` has degree 2 in each variable, the product
 /// has individual degree at most 3, costing `O(2^d)` prover field ops across all rounds.
@@ -502,5 +893,91 @@ mod tests {
         bad.a_eval += Fp::ONE;
         let mut tv_bad = Transcript::new(b"test.cubic");
         assert!(verify_cubic_rel_sumcheck(Fp::ZERO, &u, &bad, &mut tv_bad).is_err());
+    }
+
+    #[test]
+    fn rowdot_and_batched_cubic_sumchecks() {
+        let (m, k, n) = (4usize, 8usize, 8usize);
+        let a: Vec<Fp> = (0..m * k).map(|i| Fp::from_i64((i as i64) * 5 - 9)).collect();
+        let b: Vec<Fp> = (0..n * k).map(|i| Fp::from_i64(23 - (i as i64) * 3)).collect();
+        let mut z = vec![Fp::ZERO; m * n];
+        for i in 0..m {
+            for j in 0..n {
+                let mut acc = Fp::ZERO;
+                for u in 0..k {
+                    acc += a[i * k + u] * b[j * k + u];
+                }
+                z[i * n + j] = acc;
+            }
+        }
+        let r_m = vec![Fp::from_u64(7), Fp::from_i64(-11)];
+        let r_n = vec![Fp::from_u64(13), Fp::from_u64(19), Fp::from_i64(-3)];
+        let mut z_pt = r_n.clone();
+        z_pt.extend_from_slice(&r_m);
+        let z_eval = eval_mle(&z, &z_pt);
+
+        let mut tp = Transcript::new(b"test.rowdot");
+        let (pf, _) = prove_rowdot_matmul_sumcheck(&a, &b, m, k, n, &r_m, &r_n, &mut tp);
+        let mut tv = Transcript::new(b"test.rowdot");
+        let red = verify_rowdot_matmul_sumcheck(z_eval, 3, &r_m, &r_n, &pf, &mut tv).unwrap();
+        assert_eq!(eval_mle(&a, &red.a_point), red.a_eval);
+        assert_eq!(eval_mle(&b, &red.b_point), red.b_eval);
+
+        // Batched cubic zero-check over two simultaneous quadratic gates on {0,1}^4:
+        // Gate 0: x_col[i] * x_col[i] - sq_col[i] == 0
+        // Gate 1: bit_col[i] * (bit_col[i] - 1) == 0
+        let len = 16usize;
+        let x_col: Vec<Fp> = (0..len).map(|i| Fp::from_i64((i as i64) - 6)).collect();
+        let sq_col: Vec<Fp> = x_col.iter().map(|&v| v * v).collect();
+        let bit_col: Vec<Fp> = (0..len)
+            .map(|i| if i % 3 == 0 { Fp::ONE } else { Fp::ZERO })
+            .collect();
+
+        let gates = vec![
+            QuadraticGate {
+                a: AffineExpr::col(0),
+                b: AffineExpr::col(0),
+                c: AffineExpr::scaled_col(-Fp::ONE, 1),
+            },
+            QuadraticGate {
+                a: AffineExpr::col(2),
+                b: AffineExpr::col(2).add_const(-Fp::ONE),
+                c: AffineExpr::zero(),
+            },
+        ];
+        let u = vec![
+            Fp::from_u64(2),
+            Fp::from_u64(5),
+            Fp::from_i64(-7),
+            Fp::from_u64(11),
+        ];
+        let lambda = Fp::from_u64(37);
+        let mut tp2 = Transcript::new(b"test.bcubic");
+        let (bpf, _) = prove_batched_cubic_zero_check(
+            &u,
+            lambda,
+            vec![x_col.clone(), sq_col.clone(), bit_col.clone()],
+            &gates,
+            &mut tp2,
+        );
+        let mut tv2 = Transcript::new(b"test.bcubic");
+        let r_pt = verify_batched_cubic_zero_check(&u, lambda, 3, &gates, &bpf, &mut tv2).unwrap();
+        assert_eq!(eval_mle(&x_col, &r_pt), bpf.col_evals[0]);
+        assert_eq!(eval_mle(&sq_col, &r_pt), bpf.col_evals[1]);
+        assert_eq!(eval_mle(&bit_col, &r_pt), bpf.col_evals[2]);
+
+        // Violate Gate 1 at a single row -> batched proof must fail!
+        let mut bad_bits = bit_col;
+        bad_bits[5] = Fp::from_u64(2);
+        let mut tp_bad = Transcript::new(b"test.bcubic");
+        let (bpf_bad, _) = prove_batched_cubic_zero_check(
+            &u,
+            lambda,
+            vec![x_col, sq_col, bad_bits],
+            &gates,
+            &mut tp_bad,
+        );
+        let mut tv_bad = Transcript::new(b"test.bcubic");
+        assert!(verify_batched_cubic_zero_check(&u, lambda, 3, &gates, &bpf_bad, &mut tv_bad).is_err());
     }
 }

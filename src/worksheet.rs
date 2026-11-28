@@ -18,6 +18,36 @@ pub const BK: usize = 16;
 pub const BN: usize = 8;
 pub const SWIGLU_BLOCK: usize = 64;
 
+/// Hard upper bound on any scalar/cell witness on a human worksheet (`10^12`, >29,000x the
+/// largest accumulator in `stories260K` or `stories15M`). Rejecting inputs outside this
+/// bound at intake prevents hostile `i64::MIN` / `i64::MAX` overflow attacks.
+pub const MAX_ABS_SHEET_INT: i64 = 1_000_000_000_000;
+
+#[inline]
+fn within_sheet_bound(v: i64) -> bool {
+    (-MAX_ABS_SHEET_INT..=MAX_ABS_SHEET_INT).contains(&v)
+}
+
+#[inline]
+fn absorb_i64(tr: &mut Transcript, label: &[u8], v: i64) {
+    tr.absorb_bytes(label, &v.to_le_bytes());
+}
+
+#[inline]
+fn absorb_i64_slice(tr: &mut Transcript, label: &[u8], xs: &[i64]) {
+    let mut bytes = Vec::with_capacity(xs.len() * 8);
+    for &x in xs {
+        bytes.extend_from_slice(&x.to_le_bytes());
+    }
+    tr.absorb_bytes(label, &bytes);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputMode {
+    LastPosition,
+    AllPositions,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Stage {
     AttnNorm,
@@ -415,15 +445,20 @@ pub fn execute_matmul_tile(req: &MatmulTileRequest, annotation: &str) -> MatmulT
     let mut worker_row_sums = [0i64; BM];
     let mut worker_col_sums = [0i64; BN];
     for i in 0..BM {
+        let mut r_acc = 0i128;
         for j in 0..BN {
-            let mut acc = 0i64;
+            let mut acc = 0i128;
             for u in 0..BK {
-                acc += req.a[i][u] * req.b[u][j];
+                acc += (req.a[i][u] as i128) * (req.b[u][j] as i128);
             }
-            z[i][j] = acc;
-            worker_row_sums[i] += acc;
-            worker_col_sums[j] += acc;
+            z[i][j] = acc as i64;
+            r_acc += acc;
         }
+        worker_row_sums[i] = r_acc as i64;
+    }
+    for j in 0..BN {
+        let c_acc: i128 = (0..BM).map(|i| z[i][j] as i128).sum();
+        worker_col_sums[j] = c_acc as i64;
     }
     MatmulTileResponse {
         id: req.id,
@@ -446,30 +481,59 @@ pub fn verify_matmul_tile_intake(
     if req.id != resp.id || resp.annotation.trim().is_empty() {
         return Err("worksheet ID mismatch or missing participant annotation");
     }
-
-    // 1. Check cross-footing row/column sums (addition-only self-consistency).
     for i in 0..BM {
-        let rsum: i64 = resp.z[i].iter().sum();
-        if rsum != resp.worker_row_sums[i] {
+        for u in 0..BK {
+            if !within_sheet_bound(req.a[i][u]) {
+                return Err("MatmulTile A entry out of admissible bound");
+            }
+        }
+        for j in 0..BN {
+            if !within_sheet_bound(resp.z[i][j]) {
+                return Err("MatmulTile Z entry out of admissible bound");
+            }
+        }
+        if !within_sheet_bound(resp.worker_row_sums[i]) {
+            return Err("MatmulTile row sum out of admissible bound");
+        }
+    }
+    for u in 0..BK {
+        for j in 0..BN {
+            if !within_sheet_bound(req.b[u][j]) {
+                return Err("MatmulTile B entry out of admissible bound");
+            }
+        }
+    }
+    for j in 0..BN {
+        if !within_sheet_bound(resp.worker_col_sums[j]) {
+            return Err("MatmulTile col sum out of admissible bound");
+        }
+    }
+
+    // 1. Check cross-footing row/column sums in `i128` (zero overflow possible).
+    for i in 0..BM {
+        let rsum: i128 = resp.z[i].iter().map(|&v| v as i128).sum();
+        if rsum != resp.worker_row_sums[i] as i128 {
             return Err("worker row sum inconsistent with Z");
         }
     }
     for j in 0..BN {
-        let csum: i64 = (0..BM).map(|i| resp.z[i][j]).sum();
-        if csum != resp.worker_col_sums[j] {
+        let csum: i128 = (0..BM).map(|i| resp.z[i][j] as i128).sum();
+        if csum != resp.worker_col_sums[j] as i128 {
             return Err("worker col sum inconsistent with Z");
         }
     }
 
-    // 2. Post-submission randomized Freivalds check `A * (B * v) == Z * v`.
+    // 2. Absorb EVERY response field before squeezing post-submission Freivalds vector `v`.
     let mut tr = Transcript::new(b"femtosecond.intake.matmul");
     tr.absorb_bytes(b"secret", intake_secret_seed);
     tr.absorb_bytes(b"sheet_id", req.id.code().as_bytes());
     for i in 0..BM {
-        for j in 0..BN {
-            tr.absorb_u64(b"z_ij", resp.z[i][j] as u64);
-        }
+        absorb_i64_slice(&mut tr, b"z_row", &resp.z[i]);
     }
+    absorb_i64_slice(&mut tr, b"worker_row_sums", &resp.worker_row_sums);
+    absorb_i64_slice(&mut tr, b"worker_col_sums", &resp.worker_col_sums);
+    tr.absorb_bytes(b"annotation", resp.annotation.as_bytes());
+
     let mut v = [0i128; BN];
     for j in 0..BN {
         let raw = tr.squeeze_pow2_index(b"freivalds_v", 1024) as i128;
@@ -556,52 +620,81 @@ pub fn verify_rmsnorm_intake(
     intake_secret_seed: &[u8; 32],
 ) -> Result<WorkCheckAccounting, &'static str> {
     if req.id != resp.id
+        || req.dim == 0
+        || req.eps_int == 0
+        || req.x_row.len() != req.dim
+        || req.gamma.len() != req.dim
         || resp.inv_rms_g < 0
+        || !within_sheet_bound(resp.inv_rms_g)
         || resp.y_row.len() != req.dim
         || resp.rem_row.len() != req.dim
         || resp.annotation.trim().is_empty()
     {
         return Err("malformed RmsNormResponse");
     }
+    for i in 0..req.dim {
+        if !within_sheet_bound(req.x_row[i])
+            || !within_sheet_bound(req.gamma[i])
+            || !within_sheet_bound(resp.y_row[i])
+        {
+            return Err("RmsNorm entry out of admissible bound");
+        }
+    }
 
-    // Verify M = sum X_i^2 + eps_int
+    // Verify M = sum X_i^2 + eps_int using checked u128 arithmetic
     let mut m_expected = req.eps_int;
     for &x in &req.x_row {
         let xi = x as i128;
-        m_expected += (xi * xi) as u128;
+        let sq = (xi * xi) as u128;
+        m_expected = m_expected
+            .checked_add(sq)
+            .ok_or("RmsNorm sum-of-squares u128 overflow")?;
     }
     if m_expected != resp.sum_sq_plus_eps {
         return Err("RmsNorm sum-of-squares mismatch");
     }
 
-    // Verify inverse-RMS bracket without sqrt or division!
+    // Verify inverse-RMS bracket without sqrt or division using strictly checked u128 arithmetic!
     let g = resp.inv_rms_g as u128;
     let m = resp.sum_sq_plus_eps;
-    if g.saturating_mul(g).saturating_mul(m).saturating_add(resp.slack_lo) != req.numerator {
+    let lo_lhs = g
+        .checked_mul(g)
+        .and_then(|gg| gg.checked_mul(m))
+        .and_then(|ggm| ggm.checked_add(resp.slack_lo))
+        .ok_or("RmsNorm lower bracket overflow")?;
+    if lo_lhs != req.numerator {
         return Err("RmsNorm lower bracket failed");
     }
     let gp1 = g + 1;
-    if gp1
-        .saturating_mul(gp1)
-        .saturating_mul(m)
-        .checked_sub(1 + resp.slack_hi)
-        != Some(req.numerator)
-    {
+    let hi_sub = resp
+        .slack_hi
+        .checked_add(1)
+        .ok_or("RmsNorm slack_hi overflow")?;
+    let hi_lhs = gp1
+        .checked_mul(gp1)
+        .and_then(|gg| gg.checked_mul(m))
+        .and_then(|ggm| ggm.checked_sub(hi_sub))
+        .ok_or("RmsNorm upper bracket overflow or underflow")?;
+    if hi_lhs != req.numerator {
         return Err("RmsNorm upper bracket failed");
     }
 
-    // Check range of remainders and check rescaling by post-submission random linear probe
-    let mut tr = Transcript::new(b"femtosecond.intake.rmsnorm");
-    tr.absorb_bytes(b"secret", intake_secret_seed);
-    tr.absorb_bytes(b"sheet_id", req.id.code().as_bytes());
-    for i in 0..req.dim {
-        let r = resp.rem_row[i];
+    // Check remainder range and absorb ALL response fields before squeezing probe `v`
+    for &r in &resp.rem_row {
         if !(0..SCALE_SQ).contains(&r) {
             return Err("RmsNorm remainder out of [0, 10^6)");
         }
-        tr.absorb_u64(b"y", resp.y_row[i] as u64);
-        tr.absorb_u64(b"r", r as u64);
     }
+    let mut tr = Transcript::new(b"femtosecond.intake.rmsnorm");
+    tr.absorb_bytes(b"secret", intake_secret_seed);
+    tr.absorb_bytes(b"sheet_id", req.id.code().as_bytes());
+    tr.absorb_bytes(b"sum_sq", &resp.sum_sq_plus_eps.to_le_bytes());
+    absorb_i64(&mut tr, b"inv_rms_g", resp.inv_rms_g);
+    tr.absorb_bytes(b"slack_lo", &resp.slack_lo.to_le_bytes());
+    tr.absorb_bytes(b"slack_hi", &resp.slack_hi.to_le_bytes());
+    absorb_i64_slice(&mut tr, b"y_row", &resp.y_row);
+    absorb_i64_slice(&mut tr, b"rem_row", &resp.rem_row);
+    tr.absorb_bytes(b"annotation", resp.annotation.as_bytes());
 
     let mut lhs_probe = 0i128;
     let mut v_sum = 0i128;
@@ -610,12 +703,28 @@ pub fn verify_rmsnorm_intake(
     for i in 0..req.dim {
         let vi = (tr.squeeze_pow2_index(b"v", 1024) as i128) + 1;
         v_sum += vi;
-        lhs_probe += vi * (req.x_row[i] as i128) * (req.gamma[i] as i128);
-        y_probe += vi * (resp.y_row[i] as i128);
-        r_probe += vi * (resp.rem_row[i] as i128);
+        let term = vi
+            .checked_mul(req.x_row[i] as i128)
+            .and_then(|t| t.checked_mul(req.gamma[i] as i128))
+            .ok_or("RmsNorm probe product overflow")?;
+        lhs_probe = lhs_probe
+            .checked_add(term)
+            .ok_or("RmsNorm probe sum overflow")?;
+        y_probe = y_probe
+            .checked_add(vi * (resp.y_row[i] as i128))
+            .ok_or("RmsNorm y_probe overflow")?;
+        r_probe = r_probe
+            .checked_add(vi * (resp.rem_row[i] as i128))
+            .ok_or("RmsNorm r_probe overflow")?;
     }
-    let total_lhs = lhs_probe * (resp.inv_rms_g as i128) + (SCALE_SQ as i128 / 2) * v_sum;
-    let total_rhs = (SCALE_SQ as i128) * y_probe + r_probe;
+    let total_lhs = lhs_probe
+        .checked_mul(resp.inv_rms_g as i128)
+        .and_then(|p| p.checked_add((SCALE_SQ as i128 / 2) * v_sum))
+        .ok_or("RmsNorm total_lhs overflow")?;
+    let total_rhs = (SCALE_SQ as i128)
+        .checked_mul(y_probe)
+        .and_then(|p| p.checked_add(r_probe))
+        .ok_or("RmsNorm total_rhs overflow")?;
     if total_lhs != total_rhs {
         return Err("RmsNorm random linear rescaling check failed");
     }
@@ -769,22 +878,49 @@ pub fn verify_attention_head_intake(
 ) -> Result<WorkCheckAccounting, &'static str> {
     let t_len = req.seq_len_t;
     let hs = req.head_size;
+    if t_len == 0 || hs == 0 || hs % 2 != 0 || !within_sheet_bound(req.kappa) {
+        return Err("invalid AttentionHeadRequest dimensions");
+    }
     let half = hs / 2;
     if req.id != resp.id
+        || req.q_head.len() != t_len * hs
+        || req.k_head.len() != t_len * hs
+        || req.v_head.len() != t_len * hs
+        || req.freq_real.len() != t_len * half
+        || req.freq_imag.len() != t_len * half
         || resp.q_rot.len() != t_len * hs
+        || resp.q_rot_rems.len() != t_len * hs
         || resp.k_rot.len() != t_len * hs
+        || resp.k_rot_rems.len() != t_len * hs
         || resp.att_out.len() != t_len * hs
+        || resp.att_out_rems.len() != t_len * hs
         || resp.rows.len() != t_len
         || resp.annotation.trim().is_empty()
     {
         return Err("malformed AttentionHeadResponse");
     }
+    for x in req
+        .q_head
+        .iter()
+        .chain(req.k_head.iter())
+        .chain(req.v_head.iter())
+        .chain(req.freq_real.iter())
+        .chain(req.freq_imag.iter())
+        .chain(resp.q_rot.iter())
+        .chain(resp.k_rot.iter())
+        .chain(resp.att_out.iter())
+    {
+        if !within_sheet_bound(*x) {
+            return Err("AttentionHead value out of admissible bound");
+        }
+    }
 
-    // Verify RoPE rotations via Euclidean identities
+    // Verify RoPE rotations in `i128` so `i64::MIN` / `i64::MAX` can never wrap in release mode!
+    let scale128 = SCALE as i128;
     for t in 0..t_len {
         for m in 0..half {
-            let cr = req.freq_real[t * half + m];
-            let ci = req.freq_imag[t * half + m];
+            let cr = req.freq_real[t * half + m] as i128;
+            let ci = req.freq_imag[t * half + m] as i128;
             let i0 = t * hs + 2 * m;
             let i1 = i0 + 1;
             if !(0..SCALE).contains(&resp.q_rot_rems[i0])
@@ -794,60 +930,97 @@ pub fn verify_attention_head_intake(
             {
                 return Err("RoPE remainder out of [0, 1000)");
             }
-            let q0 = req.q_head[i0];
-            let q1 = req.q_head[i1];
-            if q0 * cr - q1 * ci + SCALE / 2 != SCALE * resp.q_rot[i0] + resp.q_rot_rems[i0] {
+            let q0 = req.q_head[i0] as i128;
+            let q1 = req.q_head[i1] as i128;
+            if q0 * cr - q1 * ci + scale128 / 2
+                != scale128 * (resp.q_rot[i0] as i128) + (resp.q_rot_rems[i0] as i128)
+            {
                 return Err("RoPE q0 failed");
             }
-            if q0 * ci + q1 * cr + SCALE / 2 != SCALE * resp.q_rot[i1] + resp.q_rot_rems[i1] {
+            if q0 * ci + q1 * cr + scale128 / 2
+                != scale128 * (resp.q_rot[i1] as i128) + (resp.q_rot_rems[i1] as i128)
+            {
                 return Err("RoPE q1 failed");
             }
-            let k0 = req.k_head[i0];
-            let k1 = req.k_head[i1];
-            if k0 * cr - k1 * ci + SCALE / 2 != SCALE * resp.k_rot[i0] + resp.k_rot_rems[i0] {
+            let k0 = req.k_head[i0] as i128;
+            let k1 = req.k_head[i1] as i128;
+            if k0 * cr - k1 * ci + scale128 / 2
+                != scale128 * (resp.k_rot[i0] as i128) + (resp.k_rot_rems[i0] as i128)
+            {
                 return Err("RoPE k0 failed");
             }
-            if k0 * ci + k1 * cr + SCALE / 2 != SCALE * resp.k_rot[i1] + resp.k_rot_rems[i1] {
+            if k0 * ci + k1 * cr + scale128 / 2
+                != scale128 * (resp.k_rot[i1] as i128) + (resp.k_rot_rems[i1] as i128)
+            {
                 return Err("RoPE k1 failed");
             }
         }
     }
 
+    // Validate ALL Softmax certificate slice lengths, bounds, and equations in `i128`,
+    // AND absorb EVERY response field (including `score_rems` and `att_out_rems`) into
+    // the Fiat-Shamir transcript BEFORE squeezing `v_key` and `v_d`!
     let mut tr = Transcript::new(b"femtosecond.intake.attn");
     tr.absorb_bytes(b"secret", intake_secret_seed);
     tr.absorb_bytes(b"sheet_id", req.id.code().as_bytes());
-    for row in &resp.rows {
-        for &s in &row.scores {
-            tr.absorb_u64(b"sc", s as u64);
-        }
-        for &p in &row.probs {
-            tr.absorb_u64(b"pr", p as u64);
-        }
-    }
-    for &o in &resp.att_out {
-        tr.absorb_u64(b"ao", o as u64);
-    }
+    absorb_i64_slice(&mut tr, b"q_rot", &resp.q_rot);
+    absorb_i64_slice(&mut tr, b"q_rot_rems", &resp.q_rot_rems);
+    absorb_i64_slice(&mut tr, b"k_rot", &resp.k_rot);
+    absorb_i64_slice(&mut tr, b"k_rot_rems", &resp.k_rot_rems);
+    absorb_i64_slice(&mut tr, b"att_out", &resp.att_out);
+    absorb_i64_slice(&mut tr, b"att_out_rems", &resp.att_out_rems);
+    tr.absorb_bytes(b"annotation", resp.annotation.as_bytes());
 
-    // Verify Softmax certificates (argmax + postcard exp + division remainder)
     let n_tri = t_len * (t_len + 1) / 2;
+    let exp_scale128 = EXP_SCALE as i128;
     for (t, row) in resp.rows.iter().enumerate() {
         let len = t + 1;
         if row.scores.len() != len
             || row.score_rems.len() != len
             || row.argmax_idx >= len
+            || row.clipped.len() != len
+            || row.exp_u.len() != len
+            || row.exp_v.len() != len
             || row.exp_vals.len() != len
+            || row.exp_rems.len() != len
             || row.probs.len() != len
             || row.prob_rems.len() != len
+            || !within_sheet_bound(row.exp_sum)
         {
             return Err("malformed AttentionRowCert");
         }
-        let max_sc = row.scores[row.argmax_idx];
-        let mut esum_check = 0i64;
+        for j in 0..len {
+            if !within_sheet_bound(row.scores[j])
+                || !within_sheet_bound(row.exp_vals[j])
+                || !within_sheet_bound(row.probs[j])
+            {
+                return Err("AttentionRowCert value out of admissible bound");
+            }
+        }
+
+        // Absorb every vector of `row` before any challenge is squeezed.
+        absorb_i64_slice(&mut tr, b"row.scores", &row.scores);
+        absorb_i64_slice(&mut tr, b"row.score_rems", &row.score_rems);
+        tr.absorb_u64(b"row.argmax_idx", row.argmax_idx as u64);
+        let clip_bytes: Vec<u8> = row.clipped.iter().map(|&b| u8::from(b)).collect();
+        tr.absorb_bytes(b"row.clipped", &clip_bytes);
+        let u_bytes: Vec<u8> = row.exp_u.iter().flat_map(|&u| (u as u64).to_le_bytes()).collect();
+        let v_bytes: Vec<u8> = row.exp_v.iter().flat_map(|&v| (v as u64).to_le_bytes()).collect();
+        tr.absorb_bytes(b"row.exp_u", &u_bytes);
+        tr.absorb_bytes(b"row.exp_v", &v_bytes);
+        absorb_i64_slice(&mut tr, b"row.exp_vals", &row.exp_vals);
+        absorb_i64_slice(&mut tr, b"row.exp_rems", &row.exp_rems);
+        absorb_i64(&mut tr, b"row.exp_sum", row.exp_sum);
+        absorb_i64_slice(&mut tr, b"row.probs", &row.probs);
+        absorb_i64_slice(&mut tr, b"row.prob_rems", &row.prob_rems);
+
+        let max_sc = row.scores[row.argmax_idx] as i128;
+        let mut esum_check = 0i128;
         for j in 0..len {
             if !(0..SCALE_SQ).contains(&row.score_rems[j]) {
                 return Err("score remainder out of range");
             }
-            let delta = max_sc - row.scores[j];
+            let delta = max_sc - (row.scores[j] as i128);
             if delta < 0 {
                 return Err("argmax_idx witness is not row maximum");
             }
@@ -858,29 +1031,32 @@ pub fn verify_attention_head_intake(
             } else {
                 let u = row.exp_u[j];
                 let v = row.exp_v[j];
-                if u >= 100 || v >= 100 || (100 * u + v) as i64 != delta {
+                if u >= 100 || v >= 100 || (100 * u + v) as i128 != delta {
                     return Err("invalid base-100 split of delta");
                 }
                 if !(0..EXP_SCALE).contains(&row.exp_rems[j]) {
                     return Err("exp remainder out of range");
                 }
-                if postcard.t_hi[u] * postcard.t_lo[v] + EXP_SCALE / 2
-                    != EXP_SCALE * row.exp_vals[j] + row.exp_rems[j]
+                if (postcard.t_hi[u] as i128) * (postcard.t_lo[v] as i128) + exp_scale128 / 2
+                    != exp_scale128 * (row.exp_vals[j] as i128) + (row.exp_rems[j] as i128)
                 {
                     return Err("postcard exp multiplication failed");
                 }
             }
-            esum_check += row.exp_vals[j];
+            esum_check += row.exp_vals[j] as i128;
         }
-        if esum_check <= 0 || esum_check != row.exp_sum {
+        if esum_check <= 0 || esum_check != row.exp_sum as i128 {
             return Err("Softmax exp_sum mismatch");
         }
+        let esum128 = row.exp_sum as i128;
         for j in 0..len {
             let rem = row.prob_rems[j];
             if !(0..row.exp_sum).contains(&rem) {
                 return Err("Softmax division remainder out of [0, exp_sum)");
             }
-            if row.exp_vals[j] * SCALE + (row.exp_sum / 2) != row.probs[j] * row.exp_sum + rem {
+            if (row.exp_vals[j] as i128) * scale128 + (esum128 / 2)
+                != (row.probs[j] as i128) * esum128 + (rem as i128)
+            {
                 return Err("Softmax Euclidean division check failed");
             }
         }
@@ -987,12 +1163,17 @@ pub fn execute_swiglu_sheet(
     let mut gated_rems = Vec::with_capacity(n);
 
     for i in 0..n {
-        let x = req.h1[i];
-        let (cl, u, v, ev, erem) = postcard.eval_neg_milli(x.abs());
-        let denom = EXP_SCALE + ev;
-        let num = if x >= 0 { EXP_SCALE * x } else { ev * x };
-        let (silu, srem) = div_round_euclid(num, denom);
-        let (g, grem) = div_round_euclid(silu * req.h3[i], SCALE);
+        let x = req.h1[i] as i128;
+        let abs_i64 = x.abs().min(EXP_SCALE as i128) as i64;
+        let (cl, u, v, ev, erem) = postcard.eval_neg_milli(abs_i64);
+        let denom = (EXP_SCALE + ev) as i128;
+        let num = if x >= 0 {
+            (EXP_SCALE as i128) * x
+        } else {
+            (ev as i128) * x
+        };
+        let (silu, srem) = div_round_i128(num, denom);
+        let (g, grem) = div_round_i128((silu as i128) * (req.h3[i] as i128), SCALE as i128);
 
         clipped.push(cl);
         exp_u.push(u);
@@ -1029,15 +1210,34 @@ pub fn verify_swiglu_intake(
 ) -> Result<WorkCheckAccounting, &'static str> {
     let n = req.h1.len();
     if req.id != resp.id
+        || n == 0
+        || req.h3.len() != n
+        || resp.clipped.len() != n
+        || resp.exp_u.len() != n
+        || resp.exp_v.len() != n
+        || resp.exp_vals.len() != n
+        || resp.exp_rems.len() != n
         || resp.silu_vals.len() != n
+        || resp.silu_rems.len() != n
         || resp.gated_vals.len() != n
+        || resp.gated_rems.len() != n
         || resp.annotation.trim().is_empty()
     {
         return Err("malformed SwiGluResponse");
     }
 
+    let exp_scale128 = EXP_SCALE as i128;
+    let scale128 = SCALE as i128;
     for i in 0..n {
-        let x = req.h1[i];
+        if !within_sheet_bound(req.h1[i])
+            || !within_sheet_bound(req.h3[i])
+            || !within_sheet_bound(resp.exp_vals[i])
+            || !within_sheet_bound(resp.silu_vals[i])
+            || !within_sheet_bound(resp.gated_vals[i])
+        {
+            return Err("SwiGLU value out of admissible bound");
+        }
+        let x = req.h1[i] as i128;
         let abs_x = x.abs();
         if resp.clipped[i] {
             if abs_x < 10_000 || resp.exp_vals[i] != 0 || resp.exp_rems[i] != 0 {
@@ -1046,33 +1246,38 @@ pub fn verify_swiglu_intake(
         } else {
             let u = resp.exp_u[i];
             let v = resp.exp_v[i];
-            if u >= 100 || v >= 100 || (100 * u + v) as i64 != abs_x {
+            if u >= 100 || v >= 100 || (100 * u + v) as i128 != abs_x {
                 return Err("invalid base-100 split in SwiGLU");
             }
             if !(0..EXP_SCALE).contains(&resp.exp_rems[i]) {
                 return Err("SwiGLU exp remainder out of range");
             }
-            if postcard.t_hi[u] * postcard.t_lo[v] + EXP_SCALE / 2
-                != EXP_SCALE * resp.exp_vals[i] + resp.exp_rems[i]
+            if (postcard.t_hi[u] as i128) * (postcard.t_lo[v] as i128) + exp_scale128 / 2
+                != exp_scale128 * (resp.exp_vals[i] as i128) + (resp.exp_rems[i] as i128)
             {
                 return Err("SwiGLU postcard product mismatch");
             }
         }
-        let ev = resp.exp_vals[i];
-        let denom = EXP_SCALE + ev;
-        let num = if x >= 0 { EXP_SCALE * x } else { ev * x };
-        let srem = resp.silu_rems[i];
+        let ev = resp.exp_vals[i] as i128;
+        if !(0..=exp_scale128).contains(&ev) {
+            return Err("SwiGLU exp_val out of [0, 10000]");
+        }
+        let denom = exp_scale128 + ev;
+        let num = if x >= 0 { exp_scale128 * x } else { ev * x };
+        let srem = resp.silu_rems[i] as i128;
         if !(0..denom).contains(&srem) {
             return Err("SiLU remainder out of [0, 10000 + E)");
         }
-        if num + (denom / 2) != resp.silu_vals[i] * denom + srem {
+        if num + (denom / 2) != (resp.silu_vals[i] as i128) * denom + srem {
             return Err("SiLU Euclidean division check failed");
         }
-        let grem = resp.gated_rems[i];
-        if !(0..SCALE).contains(&grem) {
+        let grem = resp.gated_rems[i] as i128;
+        if !(0..scale128).contains(&grem) {
             return Err("SwiGLU gate remainder out of [0, 1000)");
         }
-        if resp.silu_vals[i] * req.h3[i] + (SCALE / 2) != resp.gated_vals[i] * SCALE + grem {
+        if (resp.silu_vals[i] as i128) * (req.h3[i] as i128) + (scale128 / 2)
+            != (resp.gated_vals[i] as i128) * scale128 + grem
+        {
             return Err("SwiGLU gating product check failed");
         }
     }
@@ -1090,6 +1295,7 @@ pub fn verify_swiglu_intake(
 /// Complete record of a crowd-executed forward pass (assembled strictly from verified worksheets).
 pub struct CrowdExecutionTrace {
     pub cfg: ModelConfig,
+    pub output_mode: OutputMode,
     pub prompt_tokens: Vec<usize>,
     pub total_worksheets: usize,
     pub matmul_worksheets: usize,
@@ -1099,7 +1305,7 @@ pub struct CrowdExecutionTrace {
     /// Per-layer intermediate tensors materialized by the crowd (needed to construct the succinct proof).
     pub layers: Vec<LayerExecutionTrace>,
     pub final_norm: Vec<RmsNormResponse>,
-    pub final_logits_z: Vec<i64>, // T x vocab_size unrescaled logits
+    pub final_logits_z: Vec<i64>, // `vocab_size` (LastPosition) or `T * vocab_size` (AllPositions)
     pub last_pos_logits: Vec<i64>,
     pub top1_per_pos: Vec<usize>,
 }
@@ -1261,9 +1467,25 @@ pub fn execute_forward_pass_by_worksheets(
     prompt_tokens: &[usize],
     intake_seed: &[u8; 32],
 ) -> Result<CrowdExecutionTrace, &'static str> {
+    execute_forward_pass_by_worksheets_with_mode(
+        weights,
+        prompt_tokens,
+        OutputMode::AllPositions,
+        intake_seed,
+    )
+}
+
+pub fn execute_forward_pass_by_worksheets_with_mode(
+    weights: &QuantizedWeights,
+    prompt_tokens: &[usize],
+    output_mode: OutputMode,
+    intake_seed: &[u8; 32],
+) -> Result<CrowdExecutionTrace, &'static str> {
     let c = &weights.cfg;
     let t_len = prompt_tokens.len();
-    assert!(t_len > 0 && t_len <= c.seq_len);
+    if t_len == 0 || t_len > c.seq_len || prompt_tokens.iter().any(|&tok| tok >= c.vocab_size) {
+        return Err("prompt_tokens empty, longer than seq_len, or token ID out of vocab");
+    }
 
     let dim = c.dim;
     let kv_dim = c.kv_dim();
@@ -1583,10 +1805,15 @@ pub fn execute_forward_pass_by_worksheets(
         });
     }
 
-    // Final RMSNorm + Output Classifier Matmul
-    let mut final_norm = Vec::with_capacity(t_len);
-    let mut xf = vec![0i64; t_len * dim];
-    for t in 0..t_len {
+    // Final RMSNorm + Output Classifier Matmul (`LastPosition` vs `AllPositions`)
+    let final_t_indices: Vec<usize> = match output_mode {
+        OutputMode::LastPosition => vec![t_len - 1],
+        OutputMode::AllPositions => (0..t_len).collect(),
+    };
+    let out_rows = final_t_indices.len();
+    let mut final_norm = Vec::with_capacity(out_rows);
+    let mut xf = vec![0i64; out_rows * dim];
+    for (slot_idx, &t) in final_t_indices.iter().enumerate() {
         let req = RmsNormRequest {
             id: WorksheetId {
                 layer: c.n_layers as u16,
@@ -1605,7 +1832,7 @@ pub fn execute_forward_pass_by_worksheets(
         let acc = verify_rmsnorm_intake(&req, &resp, intake_seed)?;
         accounting.accumulate(acc);
         total_sheets += 1;
-        xf[t * dim..(t + 1) * dim].copy_from_slice(&resp.y_row);
+        xf[slot_idx * dim..(slot_idx + 1) * dim].copy_from_slice(&resp.y_row);
         final_norm.push(resp);
     }
 
@@ -1616,7 +1843,7 @@ pub fn execute_forward_pass_by_worksheets(
         &xf,
         c.vocab_size,
         dim,
-        t_len,
+        out_rows,
         false,
         intake_seed,
         &mut accounting,
@@ -1625,16 +1852,18 @@ pub fn execute_forward_pass_by_worksheets(
         None,
     )?;
 
-    let mut top1_per_pos = Vec::with_capacity(t_len);
-    for t in 0..t_len {
-        let row = &final_logits_z[t * c.vocab_size..(t + 1) * c.vocab_size];
+    let mut top1_per_pos = Vec::with_capacity(out_rows);
+    for r_idx in 0..out_rows {
+        let row = &final_logits_z[r_idx * c.vocab_size..(r_idx + 1) * c.vocab_size];
         let best = (0..c.vocab_size).max_by_key(|&i| row[i]).unwrap();
         top1_per_pos.push(best);
     }
-    let last_pos_logits = final_logits_z[(t_len - 1) * c.vocab_size..t_len * c.vocab_size].to_vec();
+    let last_pos_logits =
+        final_logits_z[(out_rows - 1) * c.vocab_size..out_rows * c.vocab_size].to_vec();
 
     Ok(CrowdExecutionTrace {
         cfg: *c,
+        output_mode,
         prompt_tokens: prompt_tokens.to_vec(),
         total_worksheets: total_sheets,
         matmul_worksheets: matmul_sheets,
@@ -1756,5 +1985,38 @@ mod tests {
         bad_sg.silu_vals[1] += 1;
         bad_sg.silu_rems[1] -= EXP_SCALE + bad_sg.exp_vals[1];
         assert!(verify_swiglu_intake(&sg_req, &bad_sg, &pc).is_err());
+
+        // Hostile overflow / wraparound & truncated-slice attacks on AttentionHead
+        let att_req = AttentionHeadRequest {
+            id: WorksheetId {
+                layer: 0,
+                stage: Stage::AttentionHead,
+                tile_m: 0,
+                tile_k: 0,
+                tile_n: 0,
+            },
+            head_idx: 0,
+            head_size: 2,
+            seq_len_t: 2,
+            kappa: 707,
+            q_head: vec![0, 0, 100, 0],
+            k_head: vec![0, 0, 100, 0],
+            v_head: vec![50, -30, 80, 40],
+            freq_real: vec![1000, 1000],
+            freq_imag: vec![0, 0],
+        };
+        let att_resp = execute_attention_head(&att_req, &pc, "honest head");
+        verify_attention_head_intake(&att_req, &att_resp, &pc, &seed).expect("honest attn");
+
+        // Attack 1: `1000 * i64::MIN` wraps to 0 mod 2^64 in release mode if checked in `i64`!
+        let mut wrap_attack = att_resp.clone();
+        wrap_attack.q_rot[0] = i64::MIN;
+        wrap_attack.q_rot_rems[0] = 500;
+        assert!(verify_attention_head_intake(&att_req, &wrap_attack, &pc, &seed).is_err());
+
+        // Attack 2: truncated remainder vector must return Err cleanly, never panic!
+        let mut trunc_attack = att_resp.clone();
+        trunc_attack.q_rot_rems.pop();
+        assert!(verify_attention_head_intake(&att_req, &trunc_attack, &pc, &seed).is_err());
     }
 }

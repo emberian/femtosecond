@@ -4,9 +4,12 @@
 //! claims on the same committed multilinear polynomial in a single IOPP folding run.
 
 use crate::field::{
-    build_eq_table, eval_eq, evals_to_monomial_coeffs, Fp,
+    build_eq_table, eval_eq, evals_to_monomial_coeffs, Fp, TWO_ADICITY,
 };
 use crate::sha256::{hash_leaf_fp, hash_node, Transcript};
+
+pub const MAX_BLOWUP_LOG2: u32 = 8;
+pub const MIN_IOPP_QUERIES: usize = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MerkleTree {
@@ -68,7 +71,11 @@ pub fn verify_merkle_path(
     path: &[[u8; 32]],
     n_leaves: usize,
 ) -> bool {
-    if !n_leaves.is_power_of_two() || idx >= n_leaves || (1usize << path.len()) != n_leaves {
+    if !n_leaves.is_power_of_two() || n_leaves == 0 || idx >= n_leaves {
+        return false;
+    }
+    let expected_depth = n_leaves.trailing_zeros() as usize;
+    if path.len() != expected_depth {
         return false;
     }
     let mut cur = hash_leaf_fp(leaf_val);
@@ -81,6 +88,16 @@ pub fn verify_merkle_path(
         idx >>= 1;
     }
     &cur == root
+}
+
+/// Deterministically compute the Merkle root of a constant repetition codeword `[scalar; 2^blowup_log2]`
+/// in `blowup_log2` hashes (`d = 0` BaseFold commitment check).
+pub fn constant_codeword_merkle_root(scalar: Fp, blowup_log2: u32) -> [u8; 32] {
+    let mut h = hash_leaf_fp(scalar);
+    for _ in 0..blowup_log2 {
+        h = hash_node(&h, &h);
+    }
+    h
 }
 
 /// Reed-Solomon foldable encoder `Enc_d(coeffs)` (Protocol 1 + Appendix E of BaseFold):
@@ -211,7 +228,9 @@ pub struct EvalClaim {
 
 pub fn commit_multilinear(evals: &[Fp], blowup_log2: u32) -> (BaseFoldCommitment, BaseFoldProverData) {
     assert!(evals.len().is_power_of_two() && !evals.is_empty());
+    assert!((1..=MAX_BLOWUP_LOG2).contains(&blowup_log2));
     let num_vars = evals.len().trailing_zeros();
+    assert!(num_vars + blowup_log2 <= TWO_ADICITY);
     let mut coeffs = evals.to_vec();
     evals_to_monomial_coeffs(&mut coeffs);
     let codeword = rs_foldable_encode(&coeffs, blowup_log2);
@@ -242,7 +261,12 @@ pub fn prove_batch_eval(
     num_queries: usize,
 ) -> BaseFoldBatchProof {
     assert!(!claims.is_empty());
+    assert!((1..=MAX_BLOWUP_LOG2).contains(&prover.blowup_log2));
+    assert!(prover.num_vars + prover.blowup_log2 <= TWO_ADICITY);
     let d = prover.num_vars as usize;
+    if d > 0 {
+        assert!(num_queries >= MIN_IOPP_QUERIES);
+    }
     let n_evals = 1usize << d;
     for cl in claims {
         assert_eq!(cl.point.len(), d);
@@ -250,6 +274,8 @@ pub fn prove_batch_eval(
 
     transcript.absorb_bytes(b"basefold.root", &prover.tree.root());
     transcript.absorb_u64(b"basefold.num_vars", prover.num_vars as u64);
+    transcript.absorb_u64(b"basefold.blowup_log2", prover.blowup_log2 as u64);
+    transcript.absorb_u64(b"basefold.num_queries", num_queries as u64);
     transcript.absorb_u64(b"basefold.num_claims", claims.len() as u64);
     for cl in claims {
         transcript.absorb_fp_slice(b"basefold.claim.pt", &cl.point);
@@ -417,7 +443,20 @@ pub fn verify_batch_eval(
     if claims.is_empty() {
         return Err("empty BaseFold claims");
     }
+    if !(1..=MAX_BLOWUP_LOG2).contains(&commitment.blowup_log2) {
+        return Err("unsupported BaseFold blowup_log2");
+    }
+    if commitment
+        .num_vars
+        .checked_add(commitment.blowup_log2)
+        .map_or(true, |s| s > TWO_ADICITY)
+    {
+        return Err("BaseFold domain exceeds field two-adicity");
+    }
     let d = commitment.num_vars as usize;
+    if d > 0 && num_queries < MIN_IOPP_QUERIES {
+        return Err("BaseFold num_queries must be positive for d > 0");
+    }
     for cl in claims {
         if cl.point.len() != d {
             return Err("claim point dimension mismatch");
@@ -426,6 +465,8 @@ pub fn verify_batch_eval(
 
     transcript.absorb_bytes(b"basefold.root", &commitment.root);
     transcript.absorb_u64(b"basefold.num_vars", commitment.num_vars as u64);
+    transcript.absorb_u64(b"basefold.blowup_log2", commitment.blowup_log2 as u64);
+    transcript.absorb_u64(b"basefold.num_queries", num_queries as u64);
     transcript.absorb_u64(b"basefold.num_claims", claims.len() as u64);
     for cl in claims {
         transcript.absorb_fp_slice(b"basefold.claim.pt", &cl.point);
@@ -448,15 +489,14 @@ pub fn verify_batch_eval(
             return Err("unexpected non-empty d=0 proof");
         }
         transcript.absorb_fp(b"basefold.final_scalar", proof.final_scalar);
-        // E([]) = sum_q gamma^q
-        let mut e_empty = Fp::ZERO;
-        let mut gp = Fp::ONE;
-        for _ in claims {
-            e_empty += gp;
-            gp *= gamma;
+        let expected_root = constant_codeword_merkle_root(proof.final_scalar, commitment.blowup_log2);
+        if expected_root != commitment.root {
+            return Err("d=0 Merkle root mismatch against constant codeword");
         }
-        if proof.final_scalar * e_empty != batched_claim {
-            return Err("d=0 scalar mismatch");
+        for cl in claims {
+            if cl.value != proof.final_scalar {
+                return Err("d=0 claim value mismatch");
+            }
         }
         return Ok(());
     }
@@ -626,5 +666,37 @@ mod tests {
         bad_proof2.final_scalar += Fp::ONE;
         let mut tv3 = Transcript::new(b"test.pcs");
         assert!(verify_batch_eval(&comm, &claims, &bad_proof2, &mut tv3, 24).is_err());
+
+        // Rejection 4: zero queries must be rejected for d > 0
+        let mut tv4 = Transcript::new(b"test.pcs");
+        assert!(verify_batch_eval(&comm, &claims, &proof, &mut tv4, 0).is_err());
+
+        // Rejection 5: oversized Merkle path length must not shift-overflow
+        let huge_path = vec![[0u8; 32]; 100];
+        assert!(!verify_merkle_path(&comm.root, 0, Fp::ZERO, &huge_path, 512));
+
+        // d = 0 constant commitment: valid opening passes, forged scalar against honest root fails!
+        let c0_evals = vec![Fp::from_u64(4242)];
+        let (comm0, prov0) = commit_multilinear(&c0_evals, 3);
+        let claims0 = vec![EvalClaim {
+            point: vec![],
+            value: Fp::from_u64(4242),
+        }];
+        let mut tp0 = Transcript::new(b"test.d0");
+        let pf0 = prove_batch_eval(&prov0, &claims0, &mut tp0, 0);
+        let mut tv0 = Transcript::new(b"test.d0");
+        verify_batch_eval(&comm0, &claims0, &pf0, &mut tv0, 0).expect("d=0 honest opening");
+
+        let forged_claims0 = vec![EvalClaim {
+            point: vec![],
+            value: Fp::from_u64(9999),
+        }];
+        let mut forged_pf0 = pf0.clone();
+        forged_pf0.final_scalar = Fp::from_u64(9999);
+        let mut tv0_bad = Transcript::new(b"test.d0");
+        assert!(
+            verify_batch_eval(&comm0, &forged_claims0, &forged_pf0, &mut tv0_bad, 0).is_err(),
+            "d=0 forged scalar must fail Merkle root check"
+        );
     }
 }

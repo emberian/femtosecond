@@ -244,9 +244,9 @@ impl Transcript {
         out
     }
 
-    /// Squeeze a field challenge in F_p. Since p < 2^126 and we reduce a uniform
-    /// 256-bit digest modulo p, the statistical distance from uniform on F_p is
-    /// (2^256 mod p) / 2^256 < 2^-130.
+    /// Squeeze a field challenge in F_p. For a uniform 256-bit digest reduced
+    /// modulo p < 2^126, the exact statistical distance from uniform on F_p is
+    /// R(p - R) / (p * 2^256) < 2^-130 where R = 2^256 mod p.
     pub fn squeeze_fp(&mut self, label: &[u8]) -> Fp {
         let bytes = self.squeeze_raw(label);
         let lo = u128::from_le_bytes(bytes[0..16].try_into().unwrap());
