@@ -2,7 +2,12 @@
 use clap::{Parser, ValueEnum};
 use femtosecond::model::{Fp32Weights, Tokenizer};
 use rayon::prelude::*;
-use std::{collections::HashSet, fs, path::PathBuf, time::Instant};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
 const V: usize = 512;
 const TRAIN_SEED: u64 = 0x31d57607;
@@ -16,6 +21,10 @@ enum Mode {
     Train,
     Measure,
     Sheet,
+    /// Encode a text file of stories separated by `<|endoftext|>` into token ids.
+    Tokenize,
+    /// Score a checkpoint on held-out token files beside the baselines.
+    Compare,
 }
 
 #[derive(Parser)]
@@ -55,6 +64,37 @@ struct Args {
     /// Optional file of 32 private bytes for a live desk epoch.
     #[arg(long)]
     desk_key: Option<PathBuf>,
+    /// Shape JSON for `train`. The 98,816-parameter shape when absent.
+    #[arg(long)]
+    shape: Option<PathBuf>,
+    /// Story text for `tokenize`.
+    #[arg(long)]
+    text: Option<PathBuf>,
+    /// Token file written by `tokenize`: little-endian u16, each story as BOS, pieces, EOS.
+    #[arg(long)]
+    tokens: Option<PathBuf>,
+    /// Drop the first or last segment of the text when the file starts or ends inside a story.
+    #[arg(long)]
+    drop_first: bool,
+    #[arg(long)]
+    drop_last: bool,
+    /// Token file whose stories `tokenize` must leave out, so a held-out story is never trained on.
+    #[arg(long)]
+    exclude: Option<PathBuf>,
+    /// Token files for `compare`.
+    #[arg(long)]
+    train_tokens: Option<PathBuf>,
+    #[arg(long)]
+    valid_tokens: Option<PathBuf>,
+    /// The 98,816-parameter checkpoint scored beside the new one.
+    #[arg(long, default_value = "examples/hand_stories_model.json")]
+    baseline: PathBuf,
+    /// Held-out stories scored by `compare`, from the start of the token file.
+    #[arg(long, default_value_t = 1000)]
+    stories: usize,
+    /// Longest scored prefix of a story, in input positions.
+    #[arg(long, default_value_t = 512)]
+    window: usize,
 }
 
 struct Rng(u64);
@@ -147,6 +187,8 @@ struct TeacherLane {
 }
 struct TeacherBatch<'a> {
     w: &'a Fp32Weights,
+    /// Cached positions per lane.
+    limit: usize,
     lanes: Vec<TeacherLane>,
     keys: Vec<f32>,
     values: Vec<f32>,
@@ -171,7 +213,7 @@ impl TeacherBatch<'_> {
             let mut k = project(&xb, &w.wk[l * d * kd..(l + 1) * d * kd], d, kd);
             let v = project(&xb, &w.wv[l * d * kd..(l + 1) * d * kd], d, kd);
             let mut mix = vec![0.; b * d];
-            let mut scores = vec![0.; STORY_LIMIT];
+            let mut scores = vec![0.; self.limit];
             for (s, lane) in self.lanes.iter().enumerate() {
                 let t = lane.story.len() - 1;
                 for row in [&mut q[s * d..(s + 1) * d], &mut k[s * kd..(s + 1) * kd]] {
@@ -185,7 +227,7 @@ impl TeacherBatch<'_> {
                         }
                     }
                 }
-                let base = (l * b + s) * STORY_LIMIT * kd;
+                let base = (l * b + s) * self.limit * kd;
                 self.keys[base + t * kd..base + (t + 1) * kd]
                     .copy_from_slice(&k[s * kd..(s + 1) * kd]);
                 self.values[base + t * kd..base + (t + 1) * kd]
@@ -271,6 +313,7 @@ fn generate(w: &Fp32Weights, seed: u64, batches: usize, quota: usize) -> Vec<Vec
             let n = w.cfg.n_layers * B * STORY_LIMIT * w.cfg.kv_dim();
             let mut sim = TeacherBatch {
                 w,
+                limit: STORY_LIMIT,
                 lanes,
                 keys: vec![0.; n],
                 values: vec![0.; n],
@@ -304,7 +347,11 @@ fn generate(w: &Fp32Weights, seed: u64, batches: usize, quota: usize) -> Vec<Vec
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     let tok = Tokenizer::load_llama2c(&args.tokenizer, V)?;
-    if matches!(args.mode, Mode::Corpus) {
+    if matches!(args.mode, Mode::Tokenize) {
+        tokenize(&args, &tok)?;
+    } else if matches!(args.mode, Mode::Compare) {
+        compare(&args, &tok)?;
+    } else if matches!(args.mode, Mode::Corpus) {
         let w = Fp32Weights::load_llama2c_bin(&args.teacher)?;
         if w.cfg.vocab_size != V || w.cfg.seq_len < STORY_LIMIT {
             return Err("incompatible teacher".into());
@@ -333,8 +380,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 use femtosecond::hand_model::{
-    self as hand, Desk, HandModel, Ledger, PackedModel, State, A, DIM as D, F, GROUP, LAYERS, MIX,
-    P, SHIFTED,
+    self as hand, Desk, HandModel, Ledger, PackedModel, Shape, ShapedModel, State, GROUP,
 };
 use std::fmt::Write as _;
 const LENGTH: usize = 48;
@@ -343,21 +389,22 @@ const EMB_SCALE: f32 = 20.0;
 const WEIGHT_SEED: u64 = 742399;
 #[derive(Clone)]
 struct Net {
+    shape: Shape,
     e: Vec<f32>,
     bias: Vec<f32>,
     w: Vec<Vec<f32>>,
 }
 impl Net {
-    fn zeros() -> Self {
-        let mut w = vec![];
-        for _ in 0..LAYERS {
-            w.extend([vec![0.; P * D], vec![0.; D * MIX]]);
-        }
-        w.push(vec![0.; V * D]);
+    fn zeros(shape: &Shape) -> Self {
         Self {
-            e: vec![0.; V * D],
+            shape: shape.clone(),
+            e: vec![0.; V * shape.dim],
             bias: vec![0.; V],
-            w,
+            w: shape
+                .matrix_dims()
+                .iter()
+                .map(|(r, c)| vec![0.; r * c])
+                .collect(),
         }
     }
     fn buffers(&mut self) -> impl Iterator<Item = &mut Vec<f32>> {
@@ -414,6 +461,7 @@ impl Net {
     }
     fn from_model(m: &HandModel) -> Self {
         Self {
+            shape: m.shape().clone(),
             e: m.embeddings().iter().map(|&x| x as f32).collect(),
             bias: m.bias().iter().map(|&x| x as f32).collect(),
             w: m.matrices()
@@ -433,20 +481,18 @@ struct Counts {
 }
 impl Counts {
     fn new(c: &Corpus) -> Self {
-        let mut uni = vec![0.1; V];
-        let mut pair = vec![0.; V * V];
-        let mut previous = vec![0.; V];
+        // Exact integer counts: an f32 accumulator stops at 2^24.
+        let mut pair = vec![0u64; V * V];
         for doc in &c.train {
             for p in doc.windows(2) {
-                uni[p[1]] += 1.;
-                pair[p[0] * V + p[1]] += 1.;
-                previous[p[0]] += 1.;
+                pair[p[0] * V + p[1]] += 1;
             }
         }
-        let total: f32 = uni.iter().sum();
-        for v in &mut uni {
-            *v /= total;
-        }
+        let column = |y: usize| (0..V).map(|x| pair[x * V + y]).sum::<u64>();
+        let total = pair.iter().sum::<u64>() as f64 + 0.1 * V as f64;
+        let uni = (0..V).map(|y| ((column(y) as f64 + 0.1) / total) as f32).collect();
+        let previous = pair.chunks(V).map(|r| r.iter().sum::<u64>() as f32).collect();
+        let pair = pair.into_iter().map(|v| v as f32).collect();
         Self {
             uni,
             pair,
@@ -460,8 +506,10 @@ impl Counts {
 // Initialize the lexical part with a low-rank fit of training bigram log odds.
 // Orthogonal iteration on M^T M gives a vocabulary basis. After quantizing it,
 // refit each embedding to the actual signed basis by weighted ridge regression.
-fn initialize(data: &Counts) -> Net {
-    let mut n = Net::zeros();
+fn initialize(data: &Counts, shape: &Shape) -> Net {
+    #[allow(non_snake_case)]
+    let (D, LAYERS) = (shape.dim, shape.layers.len());
+    let mut n = Net::zeros(shape);
     let mut rng = Rng(WEIGHT_SEED);
     for b in 0..V {
         n.bias[b] = data.uni[b].ln();
@@ -617,56 +665,65 @@ fn norm_factor(s: f32, hard: bool) -> (f32, f32) {
     (gain, 0.)
 }
 fn forward(n: &Net, ids: &[usize], hard: bool) -> (Vec<Tape>, Vec<f32>, Vec<f32>) {
+    let s = &n.shape;
+    let (d, a, f, sh) = (s.dim, s.a, s.f, s.shifted);
     let t = ids.len();
-    let mut x = Vec::with_capacity(t * D);
+    let mut x = Vec::with_capacity(t * d);
     for id in ids {
-        x.extend_from_slice(&n.e[id * D..(id + 1) * D]);
+        x.extend_from_slice(&n.e[id * d..(id + 1) * d]);
     }
-    let mut layers = Vec::with_capacity(LAYERS);
-    for l in 0..LAYERS {
-        let lag = 1 << l;
+    let mut layers = Vec::with_capacity(s.layers.len());
+    for (l, taps) in s.layers.iter().enumerate() {
+        let (pn, mn, heads) = (s.p(l), s.mix(l), taps.len());
+        let gates = 3 * a * heads;
         let mut routed = x.clone();
         for i in 0..t {
-            let row = &mut routed[i * D..i * D + SHIFTED];
-            if i >= lag {
-                row.copy_from_slice(&x[(i - lag) * D..(i - lag) * D + SHIFTED]);
-            } else {
-                row.fill(0.);
+            for (h, tap) in taps.iter().enumerate() {
+                let row = &mut routed[i * d + h * sh..i * d + (h + 1) * sh];
+                if i >= tap.lag {
+                    let from = (i - tap.lag) * d + h * sh;
+                    row.copy_from_slice(&x[from..from + sh]);
+                } else {
+                    row.fill(0.);
+                }
             }
         }
-        let raw = project(&routed, &n.w[2 * l], D, P);
+        let raw = project(&routed, &n.w[2 * l], d, pn);
         let p: Vec<_> = raw
             .iter()
             .map(|v| scale(*v * 0.1, hard).clamp(-99., 99.))
             .collect();
-        let mut mix = vec![0.; t * MIX];
-        let mut prob = vec![0.; t];
+        let mut mix = vec![0.; t * mn];
+        let mut prob = vec![0.; t * heads];
         for i in 0..t {
-            let row = &p[i * P..(i + 1) * P];
-            let m = &mut mix[i * MIX..(i + 1) * MIX];
-            if i < lag {
-                m[..A].copy_from_slice(&row[2 * A..3 * A]);
-            } else {
-                let prev = &p[(i - lag) * P..(i - lag + 1) * P];
-                let delta: f32 = (0..A).map(|j| row[j] * (prev[A + j] - row[A + j])).sum();
-                let a = (50. + scale(delta / 100., hard) - lag as f32).clamp(1., 99.);
-                prob[i] = a;
-                for j in 0..A {
-                    m[j] = scale(
-                        (a * prev[2 * A + j] + (100. - a) * row[2 * A + j]) / 100.,
-                        hard,
-                    );
+            let row = &p[i * pn..(i + 1) * pn];
+            let m = &mut mix[i * mn..(i + 1) * mn];
+            for (h, tap) in taps.iter().enumerate() {
+                let (q, k, v) = (3 * a * h, 3 * a * h + a, 3 * a * h + 2 * a);
+                if i < tap.lag {
+                    m[h * a..(h + 1) * a].copy_from_slice(&row[v..v + a]);
+                    continue;
+                }
+                let prev = &p[(i - tap.lag) * pn..(i - tap.lag + 1) * pn];
+                let delta: f32 = (0..a)
+                    .map(|j| row[q + j] * (prev[k + j] - row[k + j]))
+                    .sum();
+                let c = (50. + scale(delta / 100., hard) - tap.penalty as f32).clamp(1., 99.);
+                prob[i * heads + h] = c;
+                for j in 0..a {
+                    m[h * a + j] =
+                        scale((c * prev[v + j] + (100. - c) * row[v + j]) / 100., hard);
                 }
             }
-            for j in 0..F {
-                m[A + j] = scale(
-                    (24. + row[3 * A + j]).clamp(0., 99.) * row[3 * A + F + j] / 10.,
+            for j in 0..f {
+                m[a * heads + j] = scale(
+                    (24. + row[gates + j]).clamp(0., 99.) * row[gates + f + j] / 10.,
                     hard,
                 )
                 .clamp(-99., 99.);
             }
         }
-        let mut res = project(&mix, &n.w[2 * l + 1], MIX, D);
+        let mut res = project(&mix, &n.w[2 * l + 1], mn, d);
         for (z, &skip) in res.iter_mut().zip(&x) {
             *z = skip + scale(*z / 10., hard);
         }
@@ -692,7 +749,7 @@ fn forward(n: &Net, ids: &[usize], hard: bool) -> (Vec<Tape>, Vec<f32>, Vec<f32>
         });
         x = next;
     }
-    let mut logits = project(&x, &n.w[2 * LAYERS], D, V);
+    let mut logits = project(&x, n.w.last().unwrap(), d, V);
     for row in logits.chunks_exact_mut(V) {
         for (z, b) in row.iter_mut().zip(&n.bias) {
             *z = (*z + b) / 100.;
@@ -739,9 +796,14 @@ fn backward(n: &Net, doc: &[usize], hard: bool, g: &mut Net) -> f32 {
             *v *= 0.01;
         }
     }
-    let mut dx = linear_backward(&dy, &x, &n.w[2 * LAYERS], &mut g.w[2 * LAYERS], D, V);
+    let s = &n.shape;
+    let (d, a, f, sh) = (s.dim, s.a, s.f, s.shifted);
+    let top = 2 * s.layers.len();
+    let mut dx = linear_backward(&dy, &x, &n.w[top], &mut g.w[top], d, V);
     for (l, b) in tape.into_iter().enumerate().rev() {
-        let lag = 1 << l;
+        let taps = &s.layers[l];
+        let (pn, mn, heads) = (s.p(l), s.mix(l), taps.len());
+        let gates = 3 * a * heads;
         for (grad, vals) in dx.chunks_mut(GROUP).zip(b.res.chunks(GROUP)) {
             let (gain, slope) = norm_factor(vals.iter().map(|x| x.abs()).sum(), hard);
             let mut dot = 0.;
@@ -756,41 +818,45 @@ fn backward(n: &Net, doc: &[usize], hard: bool, g: &mut Net) -> f32 {
             }
         }
         let dout: Vec<_> = dx.iter().map(|x| x / 10.).collect();
-        let dm = linear_backward(&dout, &b.mix, &n.w[2 * l + 1], &mut g.w[2 * l + 1], MIX, D);
-        let mut dp = vec![0.; t * P];
+        let dm = linear_backward(&dout, &b.mix, &n.w[2 * l + 1], &mut g.w[2 * l + 1], mn, d);
+        let mut dp = vec![0.; t * pn];
         for i in 0..t {
-            let row = &b.p[i * P..(i + 1) * P];
-            let md = &dm[i * MIX..(i + 1) * MIX];
-            if i < lag {
-                for j in 0..A {
-                    dp[i * P + 2 * A + j] += md[j];
+            let row = &b.p[i * pn..(i + 1) * pn];
+            let md = &dm[i * mn..(i + 1) * mn];
+            for (h, tap) in taps.iter().enumerate() {
+                let (q, k, v) = (3 * a * h, 3 * a * h + a, 3 * a * h + 2 * a);
+                let md = &md[h * a..(h + 1) * a];
+                if i < tap.lag {
+                    for j in 0..a {
+                        dp[i * pn + v + j] += md[j];
+                    }
+                    continue;
                 }
-            } else {
-                let past = (i - lag) * P;
-                let a = b.prob[i];
-                let mut da = 0.;
-                for j in 0..A {
-                    dp[i * P + 2 * A + j] += (100. - a) * md[j] / 100.;
-                    dp[past + 2 * A + j] += a * md[j] / 100.;
-                    da += md[j] * (b.p[past + 2 * A + j] - row[2 * A + j]) / 100.;
+                let past = (i - tap.lag) * pn;
+                let c = b.prob[i * heads + h];
+                let mut dc = 0.;
+                for j in 0..a {
+                    dp[i * pn + v + j] += (100. - c) * md[j] / 100.;
+                    dp[past + v + j] += c * md[j] / 100.;
+                    dc += md[j] * (b.p[past + v + j] - row[v + j]) / 100.;
                 }
-                if a > 1. && a < 99. {
-                    for j in 0..A {
-                        dp[i * P + j] += da * (b.p[past + A + j] - row[A + j]) / 100.;
-                        dp[i * P + A + j] -= da * row[j] / 100.;
-                        dp[past + A + j] += da * row[j] / 100.;
+                if c > 1. && c < 99. {
+                    for j in 0..a {
+                        dp[i * pn + q + j] += dc * (b.p[past + k + j] - row[k + j]) / 100.;
+                        dp[i * pn + k + j] -= dc * row[q + j] / 100.;
+                        dp[past + k + j] += dc * row[q + j] / 100.;
                     }
                 }
             }
-            for j in 0..F {
-                let gate = 24. + row[3 * A + j];
-                let three = row[3 * A + F + j];
+            for j in 0..f {
+                let gate = 24. + row[gates + j];
+                let three = row[gates + f + j];
                 let v = gate.clamp(0., 99.) * three / 10.;
                 if v.abs() < 99. {
-                    let delta = md[A + j] / 10.;
-                    dp[i * P + 3 * A + F + j] += delta * gate.clamp(0., 99.);
+                    let delta = md[a * heads + j] / 10.;
+                    dp[i * pn + gates + f + j] += delta * gate.clamp(0., 99.);
                     if gate > 0. && gate < 99. {
-                        dp[i * P + 3 * A + j] += delta * three;
+                        dp[i * pn + gates + j] += delta * three;
                     }
                 }
             }
@@ -798,20 +864,22 @@ fn backward(n: &Net, doc: &[usize], hard: bool, g: &mut Net) -> f32 {
         for (v, &z) in dp.iter_mut().zip(&b.raw) {
             *v = if z.abs() < 990. { *v / 10. } else { 0. };
         }
-        let dr = linear_backward(&dp, &b.routed, &n.w[2 * l], &mut g.w[2 * l], D, P);
+        let dr = linear_backward(&dp, &b.routed, &n.w[2 * l], &mut g.w[2 * l], d, pn);
         for i in 0..t {
-            for j in SHIFTED..D {
-                dx[i * D + j] += dr[i * D + j];
+            for j in heads * sh..d {
+                dx[i * d + j] += dr[i * d + j];
             }
-            if i >= lag {
-                for j in 0..SHIFTED {
-                    dx[(i - lag) * D + j] += dr[i * D + j];
+            for (h, tap) in taps.iter().enumerate() {
+                if i >= tap.lag {
+                    for j in h * sh..(h + 1) * sh {
+                        dx[(i - tap.lag) * d + j] += dr[i * d + j];
+                    }
                 }
             }
         }
     }
-    for (&id, d) in doc.iter().zip(dx.chunks_exact(D)) {
-        for (dst, v) in g.e[id * D..(id + 1) * D].iter_mut().zip(d) {
+    for (&id, dv) in doc.iter().zip(dx.chunks_exact(d)) {
+        for (dst, v) in g.e[id * d..(id + 1) * d].iter_mut().zip(dv) {
             *dst += v * EMB_SCALE;
         }
     }
@@ -859,10 +927,16 @@ fn held_twin(n: &Net, docs: &[Vec<usize>]) -> f64 {
 }
 fn train(args: &Args, data: &Corpus, counts: &Counts) -> Result<(), String> {
     let start = Instant::now();
-    let mut net = initialize(counts);
+    let shape: Shape = match &args.shape {
+        None => Shape::default(),
+        Some(path) => serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?,
+    };
+    shape.validate()?;
+    let mut net = initialize(counts, &shape);
     let mut optim = Adam {
-        m: Net::zeros(),
-        v: Net::zeros(),
+        m: Net::zeros(&shape),
+        v: Net::zeros(&shape),
     };
     let probe = &data.valid[..data.valid.len().min(8)];
     eprintln!(
@@ -894,7 +968,7 @@ fn train(args: &Args, data: &Corpus, counts: &Counts) -> Result<(), String> {
         let parts: Vec<_> = batch
             .par_chunks(2)
             .map(|docs| {
-                let mut grad = Net::zeros();
+                let mut grad = Net::zeros(&shape);
                 let mut loss = 0.;
                 for doc in docs {
                     loss += backward(&frozen, doc, step % 2 == 0, &mut grad);
@@ -922,11 +996,13 @@ fn train(args: &Args, data: &Corpus, counts: &Counts) -> Result<(), String> {
             break;
         }
     }
-    fs::write(
-        &args.checkpoint,
-        serde_json::to_vec(&net.freeze().pack()).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
+    let model = net.freeze().pack();
+    let json = if shape == Shape::default() {
+        serde_json::to_vec(&model)
+    } else {
+        serde_json::to_vec(&ShapedModel { shape, model })
+    };
+    fs::write(&args.checkpoint, json.map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     eprintln!(
         "trained {last} steps, {tokens} targets in {:.2}s",
         start.elapsed().as_secs_f32()
@@ -997,10 +1073,7 @@ fn validate(data: &Corpus) -> Result<(), String> {
     Ok(())
 }
 fn read_model(args: &Args) -> Result<HandModel, String> {
-    HandModel::load(
-        serde_json::from_slice(&fs::read(&args.checkpoint).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?,
-    )
+    HandModel::from_json(&fs::read(&args.checkpoint).map_err(|e| e.to_string())?)
 }
 fn measure(args: &Args, tok: &Tokenizer, data: &Corpus, counts: &Counts) -> Result<(), String> {
     let model = read_model(args)?;
@@ -1050,7 +1123,7 @@ fn measure(args: &Args, tok: &Tokenizer, data: &Corpus, counts: &Counts) -> Resu
         .count();
     println!(
         "\nBefore QAT, held-out float NLL {:.5}.",
-        held_twin(&initialize(counts).freeze(), &data.valid)
+        held_twin(&initialize(counts, model.shape()).freeze(), &data.valid)
     );
     println!("\n{} training targets in {} stories, {nt} validation targets in {} stories. {nz} live signs in {slots} projection slots.",data.train.iter().map(|s|s.len()-1).sum::<usize>(),data.train.len(),data.valid.len());
     let mut suite = (0, 0, 0, 0.);
@@ -1233,6 +1306,432 @@ fn paper(args: &Args, tok: &Tokenizer) -> Result<(), String> {
     }
     Ok(())
 }
+/// The llama2.c encoder with a precomputed pair table. A leading space stands in
+/// for the SentencePiece prefix, a character outside the vocabulary becomes its
+/// UTF-8 byte pieces, and the best-scoring adjacent pair merges until none is
+/// left, leftmost on ties.
+struct Merger {
+    piece: HashMap<String, u16>,
+    pair: Vec<u16>,
+    scores: Vec<f32>,
+}
+impl Merger {
+    fn new(tok: &Tokenizer) -> Self {
+        let mut piece = HashMap::new();
+        for (i, v) in tok.vocab.iter().enumerate() {
+            piece.entry(v.clone()).or_insert(i as u16);
+        }
+        let mut pair = vec![u16::MAX; V * V];
+        for (a, left) in tok.vocab.iter().enumerate() {
+            for (b, right) in tok.vocab.iter().enumerate() {
+                if let Some(&id) = piece.get(&format!("{left}{right}")) {
+                    pair[a * V + b] = id;
+                }
+            }
+        }
+        Self {
+            piece,
+            pair,
+            scores: tok.scores.clone(),
+        }
+    }
+    fn encode(&self, text: &str) -> Vec<u16> {
+        let mut t = vec![1u16];
+        let mut buf = [0; 4];
+        for ch in std::iter::once(' ').chain(text.chars()) {
+            let s = ch.encode_utf8(&mut buf);
+            match self.piece.get(&*s) {
+                Some(&id) => t.push(id),
+                None => t.extend(s.bytes().map(|b| u16::from(b) + 3)),
+            }
+        }
+        loop {
+            let mut best = (-1e10f32, usize::MAX, 0);
+            for i in 0..t.len() - 1 {
+                let id = self.pair[t[i] as usize * V + t[i + 1] as usize];
+                if id != u16::MAX && self.scores[id as usize] > best.0 {
+                    best = (self.scores[id as usize], i, id);
+                }
+            }
+            if best.1 == usize::MAX {
+                return t;
+            }
+            t[best.1] = best.2;
+            t.remove(best.1 + 1);
+        }
+    }
+}
+fn read_tokens(path: &Path) -> Result<Vec<Vec<usize>>, String> {
+    let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut docs: Vec<Vec<usize>> = vec![];
+    for c in bytes.chunks_exact(2) {
+        let id = usize::from(u16::from_le_bytes([c[0], c[1]]));
+        if id == 1 {
+            docs.push(vec![]);
+        }
+        docs.last_mut().ok_or("token file must start with BOS")?.push(id);
+    }
+    Ok(docs)
+}
+fn tokenize(args: &Args, tok: &Tokenizer) -> Result<(), String> {
+    let text = fs::read(args.text.as_ref().ok_or("--text is required")?).map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&text);
+    let mut parts: Vec<&str> = text.split("<|endoftext|>").collect();
+    if args.drop_first {
+        parts.remove(0);
+    }
+    if args.drop_last {
+        parts.pop();
+    }
+    let parts: Vec<&str> = parts.into_iter().map(str::trim).filter(|s| !s.is_empty()).collect();
+    let merger = Merger::new(tok);
+    let docs: Vec<Vec<u16>> = parts.par_iter().map(|s| merger.encode(s)).collect();
+    let mut seen: HashSet<Vec<u16>> = match &args.exclude {
+        None => HashSet::new(),
+        Some(path) => read_tokens(path)?
+            .into_iter()
+            .map(|d| d[..d.len() - 1].iter().map(|&v| v as u16).collect())
+            .collect(),
+    };
+    let (mut out, mut kept, mut special, mut repeated, mut chars, mut bytes) =
+        (vec![], 0usize, 0usize, 0usize, 0usize, 0usize);
+    for (doc, part) in docs.into_iter().zip(&parts) {
+        if doc.len() < 3 || doc[1..].iter().any(|&v| v < 3) {
+            special += 1;
+        } else if !seen.insert(doc.clone()) {
+            repeated += 1;
+        } else {
+            kept += 1;
+            chars += part.chars().count();
+            bytes += doc.iter().filter(|&&v| (3..259).contains(&v) && v != 13).count();
+            out.extend(doc.iter().chain(&[2]).flat_map(|v| v.to_le_bytes()));
+        }
+    }
+    fs::write(args.tokens.as_ref().ok_or("--tokens is required")?, &out).map_err(|e| e.to_string())?;
+    println!(
+        "{kept} stories kept, {repeated} repeated or excluded, {special} holding a reserved id. {} tokens with BOS and EOS, {:.3} characters per piece, {bytes} byte pieces other than newline.",
+        out.len() / 2,
+        chars as f64 / (out.len() / 2 - 2 * kept) as f64
+    );
+    Ok(())
+}
+fn sha256(path: &Path) -> Result<String, String> {
+    use sha2::Digest;
+    Ok(hex::encode(sha2::Sha256::digest(
+        fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?,
+    )))
+}
+/// Start and period of a repetition that holds for at least three periods up to the last token.
+fn looping(ids: &[usize]) -> Option<(usize, usize)> {
+    for start in 0..ids.len() {
+        for period in 1..=(ids.len() - start) / 3 {
+            if (start + period..ids.len()).all(|i| ids[i] == ids[i - period]) {
+                return Some((start, period));
+            }
+        }
+    }
+    None
+}
+#[derive(Default, Clone)]
+struct Tally {
+    /// Unigram, bigram, 98,816-parameter worksheets, teacher, float twin, worksheets.
+    loss: [f64; 6],
+    targets: u64,
+    /// Sums, minima and maxima over tokens of sheets, rounds, then worker and clerk adds, reads, shifts.
+    sum: [u64; 8],
+    low: [u64; 8],
+    high: [u64; 8],
+    /// Largest observed magnitudes: in, out and head row totals, dot, dot difference, residual, group sum, logit.
+    seen: [i64; 8],
+    places: [u64; 6],
+}
+fn ledger_row(l: &Ledger) -> [u64; 8] {
+    [
+        l.sheets,
+        l.rounds,
+        l.worker.adds,
+        l.worker.reads,
+        l.worker.shifts,
+        l.clerk.adds,
+        l.clerk.reads,
+        l.clerk.shifts,
+    ]
+}
+impl Tally {
+    fn new() -> Self {
+        Self {
+            low: [u64::MAX; 8],
+            ..Self::default()
+        }
+    }
+    fn join(mut self, o: Self) -> Self {
+        for i in 0..6 {
+            self.loss[i] += o.loss[i];
+            self.places[i] += o.places[i];
+        }
+        self.targets += o.targets;
+        for i in 0..8 {
+            self.sum[i] += o.sum[i];
+            self.low[i] = self.low[i].min(o.low[i]);
+            self.high[i] = self.high[i].max(o.high[i]);
+            self.seen[i] = self.seen[i].max(o.seen[i]);
+        }
+        self
+    }
+}
+fn compare(args: &Args, tok: &Tokenizer) -> Result<(), String> {
+    let train_path = args.train_tokens.as_ref().ok_or("--train-tokens is required")?;
+    let valid_path = args.valid_tokens.as_ref().ok_or("--valid-tokens is required")?;
+    let train = read_tokens(train_path)?;
+    let mut valid = read_tokens(valid_path)?;
+    let (all_stories, all_tokens) = (valid.len(), valid.iter().map(Vec::len).sum::<usize>());
+    {
+        let held: HashSet<&Vec<usize>> = valid.iter().collect();
+        if train.iter().any(|d| held.contains(d)) {
+            return Err("a held-out story is in the training file".into());
+        }
+    }
+    valid.truncate(args.stories);
+    let complete = valid.iter().filter(|d| d.len() <= args.window + 1).count();
+    for d in &mut valid {
+        d.truncate(args.window + 1);
+    }
+    let data = Corpus { train, valid };
+    validate(&data)?;
+    let counts = Counts::new(&data);
+    let model = read_model(args)?;
+    let base = HandModel::from_json(&fs::read(&args.baseline).map_err(|e| e.to_string())?)?;
+    let teacher = Fp32Weights::load_llama2c_bin(&args.teacher)?;
+    if teacher.cfg.vocab_size != V || teacher.cfg.seq_len < args.window {
+        return Err("incompatible teacher".into());
+    }
+    let shape = model.shape();
+    let twin = Net::from_model(&model);
+    let desk = Desk::new(&model, [47; 32]); // public demonstration opening
+    let base_desk = Desk::new(&base, [47; 32]);
+    let a = shape.a;
+    let eval = |s: &Vec<usize>| -> Result<Tally, String> {
+        let mut t = Tally::new();
+        let (_, _, z) = forward(&twin, &s[..s.len() - 1], false);
+        let c = teacher.cfg;
+        let n = c.n_layers * args.window * c.kv_dim();
+        let mut sim = TeacherBatch {
+            w: &teacher,
+            limit: args.window,
+            lanes: vec![TeacherLane {
+                rng: Rng(0),
+                story: vec![s[0]],
+                stories: vec![],
+                tokens: 0,
+            }],
+            keys: vec![0.; n],
+            values: vec![0.; n],
+        };
+        let (mut state, mut base_state) = (State::default(), State::default());
+        for (p, row) in s.windows(2).zip(z.chunks_exact(V)) {
+            let mut led = Ledger::default();
+            let seen = &mut t.seen;
+            let places = &mut t.places;
+            let h = cents(desk.step(&mut state, p[0], &mut led, |sheet, ans| {
+                let peak = |v: &[i32]| v.iter().map(|x| i64::from(x.abs())).max().unwrap();
+                match sheet.id.stage {
+                    "in" => seen[0] = seen[0].max(peak(&ans[..GROUP])),
+                    "out" => seen[1] = seen[1].max(peak(&ans[..GROUP])),
+                    "head" => seen[2] = seen[2].max(peak(&ans[..GROUP])),
+                    "attention" if ans.len() > a => {
+                        seen[3] = seen[3].max(peak(&ans[..2]));
+                        seen[4] = seen[4].max(i64::from((ans[1] - ans[0]).abs()));
+                    }
+                    "norm" => {
+                        seen[5] = seen[5].max(peak(&ans[..GROUP]));
+                        seen[6] = seen[6].max(i64::from(ans[GROUP]));
+                        places[ans[GROUP + 1] as usize] += 1;
+                    }
+                    "logit" => seen[7] = seen[7].max(peak(ans)),
+                    _ => {}
+                }
+                Ok(ans.to_vec())
+            })?);
+            let small = cents(base_desk.step(
+                &mut base_state,
+                p[0],
+                &mut Ledger::default(),
+                |_, a| Ok(a.to_vec()),
+            )?);
+            let taught = sim.step();
+            sim.lanes[0].story.push(p[1]);
+            // The teacher was trained with BOS as the delimiter between stories.
+            let end = if p[1] == 2 { 1 } else { p[1] };
+            t.loss[0] -= f64::from(counts.uni[p[1]]).ln();
+            t.loss[1] -= f64::from(counts.bigram(p[0], p[1])).ln();
+            t.loss[2] += f64::from(nll(&small, p[1]));
+            t.loss[3] += f64::from(nll(&taught, end));
+            t.loss[4] += f64::from(nll(row, p[1]));
+            t.loss[5] += f64::from(nll(&h, p[1]));
+            t.targets += 1;
+            for (i, v) in ledger_row(&led).into_iter().enumerate() {
+                t.sum[i] += v;
+                t.low[i] = t.low[i].min(v);
+                t.high[i] = t.high[i].max(v);
+            }
+        }
+        Ok(t)
+    };
+    let start = Instant::now();
+    let t = data
+        .valid
+        .par_iter()
+        .map(eval)
+        .try_reduce(Tally::new, |a, b| Ok(a.join(b)))?;
+    let nt = t.targets as f64;
+    let dims = shape.matrix_dims();
+    println!("# Held-out TinyStories comparison\n");
+    println!(
+        "Shape: width {}, {} layers, {} attention channels per head, {} gate channels, {} routed coordinates per tap, {} parameters, {} cached digits.\n",
+        shape.dim,
+        shape.layers.len(),
+        shape.a,
+        shape.f,
+        shape.shifted,
+        shape.parameters(),
+        shape.cache_digits()
+    );
+    println!("| Layer | Lags (penalty) | Input projection | Output projection |\n|---:|---|---:|---:|");
+    for (l, taps) in shape.layers.iter().enumerate() {
+        let lags: Vec<_> = taps.iter().map(|t| format!("{} ({})", t.lag, t.penalty)).collect();
+        println!(
+            "| {l} | {} | {}×{} | {}×{} |",
+            lags.join(", "),
+            dims[2 * l].0,
+            dims[2 * l].1,
+            dims[2 * l + 1].0,
+            dims[2 * l + 1].1
+        );
+    }
+    let slots: usize = model.matrices().iter().map(|w| w.signs().len()).sum();
+    let live = model.matrices().iter().flat_map(|w| w.signs()).filter(|v| **v != 0).count();
+    println!("\n{live} live signs in {slots} projection slots.\n");
+    for (name, path) in [
+        ("Checkpoint", &args.checkpoint),
+        ("98,816-parameter checkpoint", &args.baseline),
+        ("Teacher", &args.teacher),
+        ("Tokenizer", &args.tokenizer),
+        ("Training tokens", train_path),
+        ("Held-out tokens", valid_path),
+    ] {
+        println!("- {name} SHA-256 `{}`", sha256(path)?);
+    }
+    println!(
+        "\nTraining file: {} stories, {} next-token targets. Held-out file: {all_stories} stories, {} targets, none of them in the training file. Scored: the first {} held-out stories, each cut to at most {} input positions ({complete} complete, {} cut), {} targets, in {:.0} s.\n",
+        data.train.len(),
+        data.train.iter().map(|s| s.len() - 1).sum::<usize>(),
+        all_tokens - all_stories,
+        data.valid.len(),
+        args.window,
+        data.valid.len() - complete,
+        t.targets,
+        start.elapsed().as_secs_f32()
+    );
+    println!("## Next-token loss on the same {} targets\n\n| Predictor | NLL (nats) | Perplexity |\n|---|---:|---:|\n| Uniform | {:.5} | 512.00 |", t.targets, (V as f64).ln());
+    for (i, name) in [
+        "Smoothed unigram of the training file",
+        "Interpolated bigram of the training file",
+        "98,816-parameter hand model, integer worksheets",
+        "stories260K teacher, float",
+        "This checkpoint, float twin",
+        "This checkpoint, integer worksheets",
+    ]
+    .iter()
+    .enumerate()
+    {
+        println!("| {name} | {:.5} | {:.3} |", t.loss[i] / nt, (t.loss[i] / nt).exp());
+    }
+    println!("\n## Pencil work per token\n\nOver all {} scored positions.\n\n| | Sheets | Rounds | Worker adds | Worker card reads | Worker shifts | Clerk adds | Clerk card reads | Clerk shifts |\n|---|---:|---:|---:|---:|---:|---:|---:|---:|", t.targets);
+    let line = |name: &str, v: [u64; 8]| {
+        let cells: Vec<_> = v.iter().map(u64::to_string).collect();
+        println!("| {name} | {} |", cells.join(" | "));
+    };
+    line("Least", t.low);
+    line("Mean, rounded", t.sum.map(|v| (v as f64 / nt).round() as u64));
+    line("Most", t.high);
+    println!("\nPositions of the first scored story.\n\n| Position | Sheets | Rounds | Worker adds | Worker card reads | Worker shifts | Clerk adds | Clerk card reads | Clerk shifts |\n|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+    let mut state = State::default();
+    for (i, &id) in data.valid[0][..data.valid[0].len() - 1].iter().enumerate() {
+        let mut led = Ledger::default();
+        desk.step(&mut state, id, &mut led, |_, a| Ok(a.to_vec()))?;
+        if [0, 1, 2, 4, 8, 16, 32, 64, 128, 256].contains(&i) {
+            line(&i.to_string(), ledger_row(&led));
+        }
+    }
+    println!("\n## Integer ranges\n\nBounds follow from inputs within ±99 and hold for any signs. Observed is the largest magnitude over the scored positions.\n\n| Quantity | Bound | Observed |\n|---|---:|---:|");
+    // Layers differ only through their printed penalties; take the widest.
+    let mut r = shape.ranges(0);
+    for l in 1..shape.layers.len() {
+        r.cents_unclipped = r.cents_unclipped.max(shape.ranges(l).cents_unclipped);
+        if shape.ranges(l) != (hand::Ranges { cents_unclipped: shape.ranges(l).cents_unclipped, ..r }) {
+            return Err("layers with different widths need one table each".into());
+        }
+    }
+    let (head, logit) = shape.head_ranges();
+    for (name, bound, seen) in [
+        ("Routed input, scaled projection, gate input, cached key or value", 99, None),
+        ("Input projection row total", r.in_raw, Some(t.seen[0])),
+        ("The same after rounding and striking one digit, before the clip", r.in_struck, None),
+        ("Query-key dot", r.dot, Some(t.seen[3])),
+        ("Difference of two dots", r.dot_difference, Some(t.seen[4])),
+        ("Past cents before the clip to [1,99]", r.cents_unclipped, None),
+        ("Cent-weighted pair sum before striking two digits", r.value_mix, None),
+        ("Gate product before striking one digit", r.gate_product, None),
+        ("Output projection row total", r.out_raw, Some(t.seen[1])),
+        ("Rounded correction", r.out_struck, None),
+        ("Residual before DecNorm", r.residual, Some(t.seen[5])),
+        ("Group magnitude sum", r.group_sum, Some(t.seen[6])),
+        ("Places struck by DecNorm", r.places as i64, t.places.iter().rposition(|&n| n > 0).map(|v| v as i64)),
+        ("Column foot of an eight-row input band", r.in_foot, None),
+        ("Column foot of an eight-row output band", r.out_foot, None),
+        ("Either side of the clerk's check, input band", r.in_check, None),
+        ("Either side of the clerk's check, output band", r.out_check, None),
+        ("Classifier row total", head, Some(t.seen[2])),
+        ("Biased logit, for any 16-bit bias", logit, Some(t.seen[7])),
+        ("Quarter-square card address / entry", 198, None),
+    ] {
+        println!("| {name} | {bound} | {} |", seen.map_or("".into(), |v| v.to_string()));
+    }
+    let groups: u64 = t.places.iter().sum();
+    let hist: Vec<_> = t.places.iter().enumerate().map(|(e, n)| format!("{e} places {n}")).collect();
+    println!("\nDecNorm groups by places struck, of {groups}: {}.\n", hist.join(", "));
+    println!("## Samples from the integer worksheets\n\nEach decode starts from BOS alone and stops at EOS or after 200 tokens. ↵ is a newline.\n");
+    let decode = |first: usize, heat: Option<u64>| -> Result<(), String> {
+        let mut state = State::default();
+        let mut rng = Rng(heat.unwrap_or(0));
+        let (mut next, mut out) = (1, vec![]);
+        while out.len() < 200 && next != 2 {
+            let z = cents(desk.step(&mut state, next, &mut Ledger::default(), |_, a| Ok(a.to_vec()))?);
+            next = match heat {
+                Some(_) => draw(&probabilities(&z, 0.8), &mut rng),
+                None if out.is_empty() => top5(&z)[first],
+                None => top5(&z)[0],
+            };
+            out.push(next);
+        }
+        let end = match (next == 2, looping(&out)) {
+            (true, _) => format!("Ends with EOS after {} tokens.", out.len()),
+            (_, Some((at, period))) => format!("Reaches 200 tokens. From token {at} it repeats with period {period}."),
+            _ => "Reaches 200 tokens without settling into a repetition.".into(),
+        };
+        println!("> {}\n\n{end}\n", decoded(tok, 1, &out));
+        Ok(())
+    };
+    for first in 0..3 {
+        println!("Greedy, first token of rank {}.\n", first + 1);
+        decode(first, None)?;
+    }
+    for seed in 1..=3 {
+        println!("Temperature 0.8, SplitMix64 seed {seed}.\n");
+        decode(0, Some(seed))?;
+    }
+    Ok(())
+}
 fn run_student(args: &Args, tok: &Tokenizer) -> Result<(), String> {
     let data: Corpus = serde_json::from_slice(&fs::read(&args.corpus).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
@@ -1301,6 +1800,7 @@ mod tests {
             .collect();
         let mut b = TeacherBatch {
             w: &w,
+            limit: STORY_LIMIT,
             lanes,
             keys: vec![0.; l * 2 * STORY_LIMIT * k],
             values: vec![0.; l * 2 * STORY_LIMIT * k],
@@ -1343,13 +1843,130 @@ mod tests {
             }
         }
     }
+    /// A two-layer member with two and three taps, unequal lags and penalties.
+    fn several_taps() -> HandModel {
+        use hand::Tap;
+        let shape = Shape {
+            dim: 24,
+            a: 8,
+            f: 16,
+            shifted: 5,
+            layers: vec![
+                vec![Tap { lag: 1, penalty: 0 }, Tap { lag: 3, penalty: 2 }],
+                vec![
+                    Tap { lag: 2, penalty: 0 },
+                    Tap { lag: 1, penalty: -3 },
+                    Tap { lag: 4, penalty: 1 },
+                ],
+            ],
+        };
+        let mut rng = Rng(5);
+        let matrices = shape
+            .matrix_dims()
+            .iter()
+            .enumerate()
+            .map(|(i, (r, c))| {
+                // Sparse output projections keep most groups below the first threshold.
+                let zero = if i % 2 == 1 { 0.8 } else { 0.4 };
+                (0..r * c)
+                    .map(|_| {
+                        if rng.unit() < zero {
+                            '0'
+                        } else if rng.unit() < 0.5 {
+                            '+'
+                        } else {
+                            '-'
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let p = PackedModel {
+            version: 1,
+            embeddings: (0..V * 24).map(|_| (rng.next() % 61) as i8 - 30).collect(),
+            bias: (0..V).map(|_| (rng.next() % 401) as i16 - 200).collect(),
+            matrices,
+        };
+        HandModel::load_shaped(shape, p).unwrap()
+    }
+    #[test]
+    fn several_taps_match_worksheets_and_differentiate() {
+        let model = several_taps();
+        let mut n = Net::from_model(&model);
+        let desk = Desk::new(&model, [9; 32]);
+        let ids = [1, 412, 319, 270, 420, 413, 411, 338, 397, 335, 401, 301, 337];
+        let mut state = State::default();
+        let (_, _, logits) = forward(&n, &ids, true);
+        for (&id, row) in ids.iter().zip(logits.chunks_exact(V)) {
+            let h = desk
+                .step(&mut state, id, &mut Ledger::default(), |_, a| Ok(a.to_vec()))
+                .unwrap();
+            for (z, f) in h.iter().zip(row) {
+                assert_eq!(*z, (*f * 100.).round() as i32);
+            }
+        }
+        let mut g = Net::zeros(&n.shape);
+        backward(&n, &ids, false, &mut g);
+        let objective = |n: &Net| {
+            let (_, _, z) = forward(n, &ids[..ids.len() - 1], false);
+            z.chunks_exact(V)
+                .zip(&ids[1..])
+                .map(|(r, &y)| nll(r, y) as f64)
+                .sum::<f64>()
+        };
+        // Both matrices of both layers: every tap's route, query, key and value carry gradient.
+        for k in 0..4 {
+            let mut order: Vec<_> = (0..g.w[k].len()).collect();
+            order.sort_by(|&i, &j| g.w[k][j].abs().total_cmp(&g.w[k][i].abs()));
+            for &i in &order[..6] {
+                let analytic = g.w[k][i];
+                n.w[k][i] += 0.002;
+                let plus = objective(&n);
+                n.w[k][i] -= 0.004;
+                let minus = objective(&n);
+                n.w[k][i] += 0.002;
+                let numeric = ((plus - minus) / 0.004) as f32;
+                assert!(
+                    (numeric - analytic).abs() < 0.025 + analytic.abs() * 0.06,
+                    "matrix {k} slot {i} numeric {numeric}, analytic {analytic}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn pair_table_encoder_matches_the_library_encoder() {
+        // A synthetic vocabulary in the tokenizer's layout: reserved ids, bytes, then pieces.
+        let mut vocab: Vec<String> = ["<unk>", "<s>", "</s>"].map(String::from).to_vec();
+        vocab.extend((0..256).map(|b| format!("<0x{b:02X}>")));
+        let pieces = [
+            " ", "a", "b", "c", "d", "e", ".", "ab", " a", "bc", " ab", "abc", "cd", " abc", "de", "e.",
+        ];
+        vocab.extend(pieces.map(String::from));
+        let mut rng = Rng(3);
+        let mut scores: Vec<f32> = (0..vocab.len()).map(|_| -(rng.unit() * 8.).floor()).collect();
+        while vocab.len() < V {
+            vocab.push(format!("<pad{}>", vocab.len()));
+            scores.push(0.);
+        }
+        let tok = Tokenizer { vocab, scores };
+        let merger = Merger::new(&tok);
+        for text in ["abc de. ab cd e.", "a", "ddd abcabc. e.e.", " ab  abcde"] {
+            let wide: Vec<usize> = merger.encode(text).into_iter().map(usize::from).collect();
+            assert_eq!(wide, tok.encode(&format!(" {text}"), true).unwrap());
+            assert!(wide.len() < text.len() + 2);
+        }
+        // Characters outside the vocabulary become their bytes, offset past the reserved ids.
+        assert_eq!(merger.encode("\né")[2..], [10 + 3, 0xC3 + 3, 0xA9 + 3]);
+        assert_eq!(looping(&[7, 1, 2, 3, 1, 2, 3, 1, 2, 3]), Some((1, 3)));
+        assert_eq!(looping(&[1, 2, 3, 1, 2, 3, 1, 2]), None);
+    }
     #[test]
     fn differentiates_through_delayed_routes_and_attention() {
         let mut n = Net::from_model(&checkpoint());
         // Stay inside smooth pieces and perturb a shared direction to avoid
         // cancellation when differencing the vocabulary log partition in f32.
         let ids = [1, 412, 319, 270, 420, 413, 411, 338, 397, 335, 401, 301];
-        let mut g = Net::zeros();
+        let mut g = Net::zeros(&n.shape);
         backward(&n, &ids, false, &mut g);
         let objective = |n: &Net| {
             let (_, _, z) = forward(n, &ids[..ids.len() - 1], false);

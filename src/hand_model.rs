@@ -1,5 +1,6 @@
-//! A four-layer predictor whose physical operators are signed sums, decimal
-//! shifts, clipping, and reads from one quarter-square card.
+//! A family of predictors whose physical operators are signed sums, decimal
+//! shifts, clipping, and reads from one quarter-square card. The constants below
+//! name the four-layer, 98,816-parameter member; `Shape` describes any member.
 use serde::{Deserialize, Serialize};
 use std::{collections::VecDeque, fmt::Write};
 
@@ -42,6 +43,169 @@ pub fn reference_card() -> String {
         writeln!(s, "| {i} | {t} |").unwrap();
     }
     s
+}
+/// One delayed position seen by a layer. It feeds one attention head (query,
+/// key and value of `Shape::a` channels each, mixed with the present position)
+/// and one routed band of `Shape::shifted` residual coordinates.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Tap {
+    pub lag: usize,
+    /// Printed constant subtracted from the past position's cents.
+    pub penalty: i32,
+}
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Shape {
+    pub dim: usize,
+    /// Channels of each attention head.
+    pub a: usize,
+    /// Gated feed-forward channels.
+    pub f: usize,
+    /// Residual coordinates routed from each delayed tap.
+    pub shifted: usize,
+    /// The delayed taps of every layer, in head and routed-band order.
+    pub layers: Vec<Vec<Tap>>,
+}
+impl Default for Shape {
+    /// The 98,816-parameter shape described by the module constants.
+    fn default() -> Self {
+        Self {
+            dim: DIM,
+            a: A,
+            f: F,
+            shifted: SHIFTED,
+            layers: (0..LAYERS)
+                .map(|l| {
+                    vec![Tap {
+                        lag: 1 << l,
+                        penalty: 1 << l,
+                    }]
+                })
+                .collect(),
+        }
+    }
+}
+/// Largest magnitude each integer of one layer can take, from the input bound 99
+/// alone. Nothing here depends on the trained signs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ranges {
+    /// Row total of the input projection, before the digit strike.
+    pub in_raw: i64,
+    /// The same total after rounding and striking one digit, before the clip.
+    pub in_struck: i64,
+    /// One query-key dot product, and the difference of two.
+    pub dot: i64,
+    pub dot_difference: i64,
+    /// Past cents before the clip to [1,99].
+    pub cents_unclipped: i64,
+    /// Cent-weighted pair sum before striking two digits.
+    pub value_mix: i64,
+    /// Gate product before striking one digit.
+    pub gate_product: i64,
+    /// Row total of the output projection, its rounded strike, and the residual.
+    pub out_raw: i64,
+    pub out_struck: i64,
+    pub residual: i64,
+    /// DecNorm magnitude sum of one group, and the largest number of places struck.
+    pub group_sum: i64,
+    pub places: usize,
+    /// Column foot of an eight-row band of each projection.
+    pub in_foot: i64,
+    pub out_foot: i64,
+    /// Both sides of the clerk's private column check for each projection.
+    pub in_check: i64,
+    pub out_check: i64,
+}
+impl Shape {
+    pub fn heads(&self, layer: usize) -> usize {
+        self.layers[layer].len()
+    }
+    /// Rows of a layer's input projection: query, key and value per head, then both gate arms.
+    pub fn p(&self, layer: usize) -> usize {
+        3 * self.a * self.heads(layer) + 2 * self.f
+    }
+    /// Columns of a layer's output projection: every head's mixture, then the gate outputs.
+    pub fn mix(&self, layer: usize) -> usize {
+        self.a * self.heads(layer) + self.f
+    }
+    /// (rows, columns) of every matrix: two per layer, then the classifier.
+    pub fn matrix_dims(&self) -> Vec<(usize, usize)> {
+        let mut dims = vec![];
+        for l in 0..self.layers.len() {
+            dims.extend([(self.p(l), self.dim), (self.dim, self.mix(l))]);
+        }
+        dims.push((VOCAB, self.dim));
+        dims
+    }
+    pub fn parameters(&self) -> usize {
+        VOCAB * self.dim + VOCAB + self.matrix_dims().iter().map(|(r, c)| r * c).sum::<usize>()
+    }
+    /// Digits a decoder keeps between tokens: routed bands, keys and values at every lag.
+    pub fn cache_digits(&self) -> usize {
+        self.layers
+            .iter()
+            .flatten()
+            .map(|t| t.lag * (self.shifted + 2 * self.a))
+            .sum()
+    }
+    pub fn validate(&self) -> Result<(), String> {
+        let whole = |n: usize| n > 0 && n % GROUP == 0;
+        if !whole(self.dim) || !whole(self.a) || !whole(self.f) || self.layers.is_empty() {
+            return Err("widths must be positive multiples of eight".into());
+        }
+        // An i8 clerk coefficient times a digit must stay on the card, every
+        // total must fit i32, and the largest group sum must have a threshold.
+        if self.dim > 4096 || self.a > 4096 || self.f > 4096 || self.layers.len() > 4096 {
+            return Err("shape too large".into());
+        }
+        for (l, taps) in self.layers.iter().enumerate() {
+            if taps.is_empty()
+                || taps.len() * self.shifted > self.dim
+                || taps.iter().any(|t| t.lag == 0 || t.lag > 4096 || t.penalty.abs() > 4096)
+                || self.ranges(l).group_sum > i64::from(THRESHOLDS[5])
+            {
+                return Err("invalid taps".into());
+            }
+        }
+        Ok(())
+    }
+    pub fn ranges(&self, layer: usize) -> Ranges {
+        let strike = |v: i64| (v + 5) / 10;
+        let (dim, a, mix) = (self.dim as i64, self.a as i64, self.mix(layer) as i64);
+        let penalty = self.layers[layer]
+            .iter()
+            .map(|t| i64::from(t.penalty.abs()))
+            .max()
+            .unwrap();
+        let out_struck = strike(99 * mix);
+        let group_sum = GROUP as i64 * (99 + out_struck);
+        Ranges {
+            in_raw: 99 * dim,
+            in_struck: strike(99 * dim),
+            dot: 9801 * a,
+            dot_difference: 2 * 9801 * a,
+            cents_unclipped: 50 + (2 * 9801 * a + 50) / 100 + penalty,
+            value_mix: 9900,
+            gate_product: 9801,
+            out_raw: 99 * mix,
+            out_struck,
+            residual: 99 + out_struck,
+            group_sum,
+            places: THRESHOLDS
+                .iter()
+                .position(|&t| group_sum <= i64::from(t))
+                .unwrap_or(THRESHOLDS.len()),
+            in_foot: 8 * 99 * dim,
+            out_foot: 8 * 99 * mix,
+            in_check: 8 * 99 * dim,
+            out_check: 8 * 99 * mix,
+        }
+    }
+    /// Classifier row total, and the biased logit for any 16-bit bias.
+    pub fn head_ranges(&self) -> (i64, i64) {
+        (99 * self.dim as i64, 99 * self.dim as i64 + 32768)
+    }
 }
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cost {
@@ -105,30 +269,47 @@ impl Matrix {
         &self.signs
     }
 }
+/// A checkpoint of any other member of the family carries its shape.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShapedModel {
+    pub shape: Shape,
+    pub model: PackedModel,
+}
 pub struct HandModel {
+    shape: Shape,
     embeddings: Vec<i8>,
     bias: Vec<i16>,
     matrices: Vec<Matrix>,
 }
 impl HandModel {
+    /// The 98,816-parameter shape.
     pub fn load(p: PackedModel) -> Result<Self, String> {
+        Self::load_shaped(Shape::default(), p)
+    }
+    /// Either checkpoint layout: a bare `PackedModel`, or a `ShapedModel`.
+    pub fn from_json(bytes: &[u8]) -> Result<Self, String> {
+        let v: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        if v.get("shape").is_some() {
+            let m: ShapedModel = serde_json::from_value(v).map_err(|e| e.to_string())?;
+            Self::load_shaped(m.shape, m.model)
+        } else {
+            Self::load(serde_json::from_value(v).map_err(|e| e.to_string())?)
+        }
+    }
+    pub fn load_shaped(shape: Shape, p: PackedModel) -> Result<Self, String> {
+        shape.validate()?;
+        let dims = shape.matrix_dims();
         if p.version != 1
-            || p.embeddings.len() != VOCAB * DIM
+            || p.embeddings.len() != VOCAB * shape.dim
             || p.bias.len() != VOCAB
             || p.embeddings.iter().any(|v| !(-99..=99).contains(v))
-            || p.matrices.len() != 2 * LAYERS + 1
+            || p.matrices.len() != dims.len()
         {
             return Err("invalid model shape or embedding".into());
         }
         let mut matrices = vec![];
-        for (i, s) in p.matrices.into_iter().enumerate() {
-            let (rows, cols) = if i == 2 * LAYERS {
-                (VOCAB, DIM)
-            } else if i % 2 == 0 {
-                (P, DIM)
-            } else {
-                (DIM, MIX)
-            };
+        for (s, (rows, cols)) in p.matrices.into_iter().zip(dims) {
             if s.len() != rows * cols {
                 return Err("invalid matrix length".into());
             }
@@ -144,10 +325,14 @@ impl HandModel {
             matrices.push(Matrix { rows, cols, signs });
         }
         Ok(Self {
+            shape,
             embeddings: p.embeddings,
             bias: p.bias,
             matrices,
         })
+    }
+    pub fn shape(&self) -> &Shape {
+        &self.shape
     }
     pub fn embeddings(&self) -> &[i8] {
         &self.embeddings
@@ -178,6 +363,7 @@ enum Task<'a> {
         v: &'a [i32],
         past: Option<(&'a [i32], &'a [i32])>,
         lag: i32,
+        penalty: i32,
     },
     Gate {
         one: &'a [i32],
@@ -199,6 +385,12 @@ pub struct Sheet<'a> {
 pub type Answer = Vec<i32>;
 type Fields = Vec<(&'static str, usize)>;
 impl Sheet<'_> {
+    fn width(&self) -> usize {
+        match &self.task {
+            Task::Attention { v, .. } => v.len(),
+            _ => GROUP,
+        }
+    }
     fn fields(&self) -> Fields {
         match &self.task {
             Task::Projection { .. } => vec![("Row sums", GROUP), ("Column sum", 1)],
@@ -206,7 +398,7 @@ impl Sheet<'_> {
                 ("Self dot", 1),
                 ("Past dot", 1),
                 ("Past cents", 1),
-                ("Output", A),
+                ("Output", self.width()),
             ],
             Task::Residual { .. } => vec![
                 ("Residual", GROUP),
@@ -214,7 +406,7 @@ impl Sheet<'_> {
                 ("Places", 1),
                 ("Output", GROUP),
             ],
-            Task::Attention { .. } => vec![("Output", A)],
+            Task::Attention { .. } => vec![("Output", self.width())],
             _ => vec![("Output", GROUP)],
         }
     }
@@ -239,7 +431,14 @@ impl Sheet<'_> {
                 .iter()
                 .map(|&v| c.shift(v, 1, true).clamp(-99, 99))
                 .collect(),
-            Task::Attention { q, k, v, past, lag } => {
+            Task::Attention {
+                q,
+                k,
+                v,
+                past,
+                penalty,
+                ..
+            } => {
                 let Some((pk, pv)) = past else {
                     return v.to_vec();
                 };
@@ -253,7 +452,7 @@ impl Sheet<'_> {
                 };
                 let now = dot(k);
                 let old = dot(pk);
-                let p = (50 + c.shift(old - now, 2, true) - lag).clamp(1, 99);
+                let p = (50 + c.shift(old - now, 2, true) - penalty).clamp(1, 99);
                 let self_p = 100 - p;
                 c.adds += 4;
                 let mut out = vec![now, old, p];
@@ -310,7 +509,8 @@ impl Sheet<'_> {
             Task::Projection{..}=>"Start each row at zero. Read each sign and add or subtract its input. Skip zeros. Copy the eight row totals and sum them down the column.",
             Task::Scale(_)=>"Round each signed raw sum to tens, strike one digit, and clip to ±99.",
             Task::Attention{past:None,..}=>"The delayed position is empty. Copy the current value vector.",
-            Task::Attention{..}=>"Use the postcard for the two query-key dots. Subtract the self dot from the past dot, round and strike two digits, add 50, subtract the lag and clip to [1,99]. For each value pair use the postcard for past cents with past value and (100 minus past cents) with self value. Add, round and strike two digits.",
+            Task::Attention{lag,penalty,..} if lag==penalty=>"Use the postcard for the two query-key dots. Subtract the self dot from the past dot, round and strike two digits, add 50, subtract the lag and clip to [1,99]. For each value pair use the postcard for past cents with past value and (100 minus past cents) with self value. Add, round and strike two digits.",
+            Task::Attention{..}=>"Use the postcard for the two query-key dots. Subtract the self dot from the past dot, round and strike two digits, add 50, subtract the printed penalty and clip to [1,99]. For each value pair use the postcard for past cents with past value and (100 minus past cents) with self value. Add, round and strike two digits.",
             Task::Gate{..}=>"Add 24 to the first input and clip to [0,99]. Combine with the second input using the postcard, round and strike one digit, then clip to ±99.",
             Task::Residual{..}=>"Round each raw sum and strike one digit. Add its skip input. Sum the eight magnitudes and select the first sufficient threshold on the card. Strike that many digits from each magnitude, restore its sign and clip to ±99.",
             Task::Head{..}=>"Add the bias to each raw logit. Read the result in hundredths."
@@ -341,10 +541,20 @@ impl Sheet<'_> {
                 }
             }
             Task::Scale(x) => line(&mut s, "Raw", x),
-            Task::Attention { q, k, v, past, lag } => {
+            Task::Attention {
+                q,
+                k,
+                v,
+                past,
+                lag,
+                penalty,
+            } => {
                 line(&mut s, "Value", v);
                 if let Some((pk, pv)) = past {
                     line(&mut s, "Lag", &[*lag]);
+                    if lag != penalty {
+                        line(&mut s, "Penalty", &[*penalty]);
+                    }
                     line(&mut s, "Query", q);
                     line(&mut s, "Key", k);
                     line(&mut s, "Past key", pk);
@@ -433,6 +643,9 @@ impl<'a> Desk<'a> {
     pub fn new(model: &'a HandModel, key: [u8; 32]) -> Self {
         let mut h = blake3::Hasher::new_derive_key("hand model desk v1");
         h.update(&key);
+        if model.shape != Shape::default() {
+            h.update(&serde_json::to_vec(&model.shape).unwrap());
+        }
         for &x in &model.embeddings {
             h.update(&x.to_le_bytes());
         }
@@ -481,12 +694,14 @@ impl<'a> Desk<'a> {
         self.commitment
     }
     fn card(&self,id:Id)->Result<(&Card,u32),String>{
-        let (idx,bound)=match (id.stage,id.layer){
-            ("in",l) if l<LAYERS=>(2*l,6336),
-            ("out",l) if l<LAYERS=>(2*l+1,3960),
-            ("head",LAYERS)=>(2*LAYERS,6336),
+        let layers=self.model.shape.layers.len();
+        let idx=match (id.stage,id.layer){
+            ("in",l) if l<layers=>2*l,
+            ("out",l) if l<layers=>2*l+1,
+            ("head",l) if l==layers=>2*layers,
             _=>return Err("unknown projection".into()),
         };
+        let bound=99*self.model.matrices[idx].cols as u32;
         if id.row%GROUP!=0{return Err("misaligned row".into());}
         Ok((self.cards[idx].get(id.row/GROUP).ok_or("unknown band")?,bound))
     }
@@ -567,7 +782,8 @@ struct History {
 }
 #[derive(Default)]
 pub struct State {
-    layers: [History; LAYERS],
+    /// One history per layer and tap, sized on the first step.
+    layers: Vec<Vec<History>>,
     position: usize,
     epoch: Option<blake3::Hash>,
 }
@@ -576,6 +792,8 @@ pub struct Ledger {
     pub worker: Cost,
     pub clerk: Cost,
     pub sheets: u64,
+    /// Sequential handoffs: sheets issued within one round need no earlier sheet of that round.
+    pub rounds: u64,
 }
 /// The callback receives the issued operands and the simulated worker's return.
 /// A paper adapter can substitute a parsed hand-in. Only accepted outputs flow
@@ -594,12 +812,28 @@ impl Desk<'_> {
         if token >= VOCAB {
             return Err("token outside vocabulary".into());
         }
-        let mut x: Vec<_> = self.model.embeddings[token * DIM..(token + 1) * DIM]
+        let shape = &self.model.shape;
+        let (dim, a, f, shifted, layers) = (
+            shape.dim,
+            shape.a,
+            shape.f,
+            shape.shifted,
+            shape.layers.len(),
+        );
+        if state.layers.is_empty() {
+            state.layers = shape
+                .layers
+                .iter()
+                .map(|taps| taps.iter().map(|_| History::default()).collect())
+                .collect();
+        }
+        let mut x: Vec<_> = self.model.embeddings[token * dim..(token + 1) * dim]
             .iter()
             .copied()
             .map(i32::from)
             .collect();
         let pos = state.position;
+        let mut rounds = 0;
         let mut issue = |l, stage, row, task: Task<'_>| {
             let sheet = Sheet {
                 id: Id {
@@ -616,8 +850,8 @@ impl Desk<'_> {
             ledger.sheets += 1;
             Ok::<_, String>(ans)
         };
-        let mut pending = Vec::with_capacity(LAYERS);
-        for l in 0..=LAYERS {
+        let mut pending: Vec<Vec<(Vec<i32>, (Vec<i32>, Vec<i32>))>> = Vec::with_capacity(layers);
+        for l in 0..=layers {
             let mut project = |idx: usize, stage, input: &[i32]| -> Result<Vec<i32>, String> {
                 let w = &self.model.matrices[idx];
                 let mut out = Vec::with_capacity(w.rows);
@@ -632,7 +866,7 @@ impl Desk<'_> {
                 }
                 Ok(out)
             };
-            if l == LAYERS {
+            if l == layers {
                 let raw = project(2 * l, "head", &x)?;
                 let mut y = Vec::with_capacity(VOCAB);
                 for i in (0..VOCAB).step_by(GROUP) {
@@ -646,61 +880,76 @@ impl Desk<'_> {
                         },
                     )?);
                 }
-                for (l, (route, kv)) in pending.into_iter().enumerate() {
-                    let h = &mut state.layers[l];
-                    let lag = 1 << l;
-                    if h.route.len() == lag {
-                        h.route.pop_front();
-                        h.kv.pop_front();
+                for (l, taps) in pending.into_iter().enumerate() {
+                    for (h, (route, kv)) in taps.into_iter().enumerate() {
+                        let hist: &mut History = &mut state.layers[l][h];
+                        if hist.route.len() == shape.layers[l][h].lag {
+                            hist.route.pop_front();
+                            hist.kv.pop_front();
+                        }
+                        hist.route.push_back(route);
+                        hist.kv.push_back(kv);
                     }
-                    h.route.push_back(route);
-                    h.kv.push_back(kv);
                 }
                 state.position += 1;
                 state.epoch = Some(self.commitment);
+                // Projection, scaling, attention beside the gates, output
+                // projection and DecNorm in each layer; classifier and bias.
+                ledger.rounds += rounds + 2;
                 return Ok(y);
             }
-            let lag = 1 << l;
-            let h = &state.layers[l];
+            let taps = &shape.layers[l];
+            let hist = &state.layers[l];
+            let (p_rows, heads) = (shape.p(l), taps.len());
             let mut routed = x.clone();
-            if h.route.len() == lag {
-                routed[..SHIFTED].copy_from_slice(&h.route[0]);
-            } else {
-                routed[..SHIFTED].fill(0);
+            for (h, tap) in taps.iter().enumerate() {
+                let band = &mut routed[h * shifted..(h + 1) * shifted];
+                if hist[h].route.len() == tap.lag {
+                    band.copy_from_slice(&hist[h].route[0]);
+                } else {
+                    band.fill(0);
+                }
             }
             let raw = project(2 * l, "in", &routed)?;
-            let mut p = Vec::with_capacity(P);
-            for i in (0..P).step_by(GROUP) {
+            let mut p = Vec::with_capacity(p_rows);
+            for i in (0..p_rows).step_by(GROUP) {
                 p.extend(issue(l, "scale", i, Task::Scale(&raw[i..i + GROUP]))?);
             }
-            let (q, k, v) = (&p[..A], &p[A..2 * A], &p[2 * A..3 * A]);
-            let past = (h.kv.len() == lag).then(|| (h.kv[0].0.as_slice(), h.kv[0].1.as_slice()));
-            let ans = issue(
-                l,
-                "attention",
-                0,
-                Task::Attention {
-                    q,
-                    k,
-                    v,
-                    past,
-                    lag: lag as i32,
-                },
-            )?;
-            let mut mix = ans[ans.len() - A..].to_vec();
-            for i in (0..F).step_by(GROUP) {
+            let mut mix = Vec::with_capacity(shape.mix(l));
+            for (h, tap) in taps.iter().enumerate() {
+                let block = &p[3 * a * h..3 * a * (h + 1)];
+                let (q, k, v) = (&block[..a], &block[a..2 * a], &block[2 * a..]);
+                let past = (hist[h].kv.len() == tap.lag)
+                    .then(|| (hist[h].kv[0].0.as_slice(), hist[h].kv[0].1.as_slice()));
+                let ans = issue(
+                    l,
+                    "attention",
+                    h * a,
+                    Task::Attention {
+                        q,
+                        k,
+                        v,
+                        past,
+                        lag: tap.lag as i32,
+                        penalty: tap.penalty,
+                    },
+                )?;
+                mix.extend_from_slice(&ans[ans.len() - a..]);
+            }
+            let gates = 3 * a * heads;
+            for i in (0..f).step_by(GROUP) {
                 mix.extend(issue(
                     l,
                     "gate",
                     i,
                     Task::Gate {
-                        one: &p[3 * A + i..3 * A + i + GROUP],
-                        three: &p[3 * A + F + i..3 * A + F + i + GROUP],
+                        one: &p[gates + i..gates + i + GROUP],
+                        three: &p[gates + f + i..gates + f + i + GROUP],
                     },
                 )?);
             }
             let w = &self.model.matrices[2 * l + 1];
-            let mut next = Vec::with_capacity(DIM);
+            let mut next = Vec::with_capacity(dim);
             for (band, signs) in w.signs.chunks_exact(GROUP * w.cols).enumerate() {
                 let i = band * GROUP;
                 let raw = issue(l, "out", i, Task::Projection { w: signs, x: &mix })?;
@@ -715,7 +964,18 @@ impl Desk<'_> {
                 )?;
                 next.extend_from_slice(&n[GROUP + 2..]);
             }
-            pending.push((x[..SHIFTED].to_vec(), (k.to_vec(), v.to_vec())));
+            pending.push(
+                (0..heads)
+                    .map(|h| {
+                        let block = &p[3 * a * h..3 * a * (h + 1)];
+                        (
+                            x[h * shifted..(h + 1) * shifted].to_vec(),
+                            (block[a..2 * a].to_vec(), block[2 * a..].to_vec()),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            rounds += 5;
             x = next;
         }
         unreachable!()
@@ -747,6 +1007,123 @@ mod tests {
             .flat_map(|l| l.split_whitespace().skip(1).map(|x| x.parse().unwrap()))
             .collect();
         assert_eq!(entries, QUARTER_SQUARE);
+    }
+    #[test]
+    fn published_shape_and_ranges() {
+        let s = Shape::default();
+        assert_eq!(s.parameters(), 98_816);
+        assert_eq!((s.p(0), s.mix(0), s.cache_digits()), (P, MIX, 600));
+        assert_eq!(s.matrix_dims()[..2], [(P, DIM), (DIM, MIX)]);
+        let r = s.ranges(3);
+        assert_eq!(
+            (r.in_raw, r.dot, r.dot_difference, r.value_mix, r.gate_product),
+            (6336, 78408, 156816, 9900, 9801)
+        );
+        assert_eq!(
+            (r.out_raw, r.out_struck, r.residual, r.group_sum, r.places),
+            (3960, 396, 495, 3960, 1)
+        );
+        assert_eq!((r.in_foot, s.head_ranges()), (50688, (6336, 39104)));
+        assert_eq!(r.cents_unclipped, 50 + 1568 + 8);
+    }
+    /// A two-layer member with two and three taps, unequal lags and penalties.
+    fn small() -> HandModel {
+        let shape = Shape {
+            dim: 24,
+            a: 8,
+            f: 16,
+            shifted: 5,
+            layers: vec![
+                vec![Tap { lag: 1, penalty: 0 }, Tap { lag: 3, penalty: 2 }],
+                vec![
+                    Tap { lag: 2, penalty: 0 },
+                    Tap { lag: 1, penalty: -3 },
+                    Tap { lag: 4, penalty: 1 },
+                ],
+            ],
+        };
+        let mut seed = 77u32;
+        let mut next = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed >> 16
+        };
+        let matrices = shape
+            .matrix_dims()
+            .iter()
+            .map(|(r, c)| (0..r * c).map(|_| ['+', '-', '0'][next() as usize % 3]).collect())
+            .collect();
+        let p = PackedModel {
+            version: 1,
+            embeddings: (0..VOCAB * 24).map(|_| (next() % 199) as i8 - 99).collect(),
+            bias: (0..VOCAB).map(|_| (next() % 2001) as i16 - 1000).collect(),
+            matrices,
+        };
+        HandModel::load_shaped(shape, p).unwrap()
+    }
+    #[test]
+    fn several_taps_cache_and_replay() {
+        let m = small();
+        let desk = Desk::new(&m, [3; 32]);
+        assert_ne!(
+            desk.commitment(),
+            Desk::new(&model(), [3; 32]).commitment()
+        );
+        let tokens = [1, 400, 270, 320, 401, 470, 415, 390, 433, 7, 99];
+        let mut state = State::default();
+        let (mut delayed, mut penalised) = (0, 0);
+        let mut last = vec![];
+        for (t, &token) in tokens.iter().enumerate() {
+            let mut led = Ledger::default();
+            last = desk
+                .step(&mut state, token, &mut led, |s, ans| {
+                    if let Task::Attention {
+                        past: Some((pk, pv)),
+                        lag,
+                        penalty,
+                        ..
+                    } = &s.task
+                    {
+                        delayed += 1;
+                        // Every delayed operand is the one issued `lag` tokens earlier.
+                        assert!(t >= *lag as usize && pk.len() == 8 && pv.len() == 8);
+                        penalised += usize::from(lag != penalty);
+                        assert_eq!(s.render(None).contains("Penalty"), lag != penalty);
+                    }
+                    let parsed = s.parse(&s.render(Some(ans)))?;
+                    assert_eq!(parsed, ans);
+                    Ok(parsed)
+                })
+                .unwrap();
+            assert_eq!(led.rounds, 12);
+            // Bands: 2 layers of in, scale, heads, gates, out and norm, then the classifier.
+            assert_eq!(led.sheets, (10 + 10 + 2 + 2 + 3 + 3) + (13 + 13 + 3 + 2 + 3 + 3) + 128);
+        }
+        assert_eq!(delayed, 10 + 8 + 9 + 10 + 7);
+        assert!(penalised > 0);
+        // The cached decode equals a decode that replays the prefix from an empty state.
+        let mut fresh = State::default();
+        let mut again = vec![];
+        for &token in &tokens {
+            again = desk
+                .step(&mut fresh, token, &mut Ledger::default(), |_, a| Ok(a.to_vec()))
+                .unwrap();
+        }
+        assert_eq!(last, again);
+        assert!(last.iter().any(|v| *v != last[0]));
+    }
+    #[test]
+    fn rejects_shapes_outside_the_family() {
+        let bad = |edit: fn(&mut Shape)| {
+            let mut s = Shape::default();
+            edit(&mut s);
+            s.validate().is_err()
+        };
+        assert!(Shape::default().validate().is_ok());
+        assert!(bad(|s| s.dim = 60));
+        assert!(bad(|s| s.shifted = 65));
+        assert!(bad(|s| s.layers[2][0].lag = 0));
+        assert!(bad(|s| s.layers.clear()));
+        assert!(bad(|s| s.layers[1].clear()));
     }
     #[test]
     fn paper_pipeline_and_atomic_retry() {
