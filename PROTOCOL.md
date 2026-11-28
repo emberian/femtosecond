@@ -36,7 +36,7 @@ $$\hat{v} = \operatorname{round}(1000 \cdot v) \in \mathbb{Z}.$$
 
 1. **Human digit ergonomics**:
    - In `stories15M`, the median quantized weight magnitude $|\hat{W}_{i,j}|$ is **24** (two decimal digits; 90th percentile **67**, 99th percentile **126**). In `stories260K`, the median $|\hat{W}_{i,j}|$ is **103** (90th percentile **351**).
-   - Across all layers of both models, the maximum absolute inner-product accumulator is $33{,}941{,}845$ (**8 decimal digits**).
+   - Across the ten-prompt suite and six-token continuations on both checkpoints, the largest absolute completed weight projection or classifier dot was **36,502,052** (8 digits). Causal attention dots and value mixtures reached **301,158,901** (9 digits). These measured maxima describe this workload.
    - **Nearest-integer rescaling by $S = 1000$** (ties toward $+\infty$) is:
      $$Q = \left\lfloor \frac{Z + 500}{1000} \right\rfloor, \qquad R = (Z + 500) - 1000 Q \in \{0, \dots, 999\}.$$
      *(Note: initial checkpoint weights are imported once via `round(1000.0_f32 * w)` — binary32 ties-away-from-zero — and committed into $\mathsf{com}(W)$; all forward-pass rescalings follow the exact integer Euclidean equation above.)*
@@ -49,9 +49,14 @@ $$\hat{v} = \operatorname{round}(1000 \cdot v) \in \mathbb{Z}.$$
      the participant performs **one** multiplication and drops four digits:
      $$E(\Delta) = \left\lfloor \frac{T_{\text{hi}}[u] \cdot T_{\text{lo}}[v] + 5000}{10{,}000} \right\rfloor \in [0, 10{,}000].$$
 3. **Measured fidelity against FP32 (no retraining or fine-tuning)**:
-   Tested directly on unmodified pretrained weights for the prompt `"Once upon a time, there was a little girl named Lily."`:
-   - **`stories260K`** ($T = 18$ tokens): **18 / 18** exact top-1 token matches across every prompt position; final-position logit Pearson correlation **$r = 0.999990$** (`" She"`: `17.666` vs. FP32 `17.689`).
-   - **`stories15M`** ($T = 15$ tokens, 32,000-word vocabulary): **15 / 15** exact top-1 token matches across every prompt position; final-position logit Pearson correlation **$r = 0.999881$** (`" She"`: `20.653` vs. FP32 `20.549`).
+   The original prompt, `"Once upon a time, there was a little girl named Lily."`, reproduced **18/18** top-1 matches on `stories260K` (final-logit Pearson $r=0.99999039$) and **15/15** on `stories15M` ($r=0.99988140$). Both predict `" She"`. The original run reported logits of 17.666 vs. FP32 17.689 and 20.653 vs. FP32 20.549, respectively. The ten-prompt suite includes Lily:
+
+   | Checkpoint | All-position top-1 | All-position top-5 shared slots | Mean final-logit Pearson $r$ | Identical six-token continuations |
+   |---|---:|---:|---:|---:|
+   | `stories260K` | 184/185 (99.46%) | 914/925 (98.81%) | 0.99999433 | 10/10 |
+   | `stories15M` | 101/103 (98.06%) | 495/515 (96.12%) | 0.99910741 | 7/10 |
+
+   Each continuation uses the model's own greedy tokens. Cached decimal logits matched a full-prefix decimal replay at every generated position. [Per-prompt results, commands and worksheet critical path](examples/fidelity_and_critical_path.md)
 
 ---
 
