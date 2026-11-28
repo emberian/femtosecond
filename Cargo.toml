@@ -1,0 +1,8 @@
+[package]
+name = "femtosecond"
+version = "0.1.0"
+edition = "2021"
+description = "Verifiable crowd forward-pass execution of a Llama-2 language model with sublinear worksheet checks and a succinct Reed-Solomon BaseFold + sumcheck proof."
+license = "MIT OR Apache-2.0"
+
+[dependencies]
