@@ -1,63 +1,37 @@
-# HORSESHIT.md — What Is Real Here and What Is Still Horseshit
+# HORSESHIT.md — What Was Horseshit, What Got Built, and What Still Is
 
-An honest audit of where `femtosecond` stands right now, what parts of our own pitch or code do not yet hold water, and what has to be replaced or built next.
-
----
-
-## 1. ~~Hand-Rolled Zero-Dependency Cryptography~~ (Deleted)
-
-`src/sha256.rs`, `src/field.rs`, and `src/pcs.rs` have now been deleted and replaced in `Cargo.toml` by upstream [`provekit-whir`](https://crates.io/crates/provekit-whir), [`provekit-spongefish`](https://crates.io/crates/provekit-spongefish), and `ark-ff` / `ark-poly` / `ark-serialize` `0.6` (see [`BACKEND.md`](BACKEND.md) for the exact backend decision after auditing `zkml-research/docs/VERDICTS.md`).
-
-What was still deeper horseshit than NIH crates—caught in external review—was the **architectural frame** itself:
-- **Humans as witness-generators standing next to a machine zkLLM**: if the crowd only fills integer cells and a single machine prover runs a monolithic proof at the end of a 339-year campaign, no human ever touches the proof, and there is zero certificate of partial progress for 339 years. That motivates two structural upgrades now in flight:
-  1. **A cryptography-free, machine-free interactive proof with a human verifier (`HUMAN_VERIFIER.md`)**: one patient person with dice verifies the crowd's forward pass in $|W| + \operatorname{polylog}$ small-field operations via interactive sumcheck + LogUp-GKR over small primes combined by CRT—independent of sequence length and batch size, with zero computers or hashes.
-  2. **Live incremental claim folding (`ACCUMULATOR.md`)**: folding worksheet claims into a running `provekit-whir` linear-form accumulator as sheets arrive so a public certificate exists at every moment rather than only at the end.
-- **Per-sheet Freivalds collapses at $c = 1$ (`KV-cache` contradiction)**: Freivalds on an $r \times k \times c$ tile saves $rkc / (rk + kc + rc) < c$, so at single-token decoding ($c = 1$), `8×16×1` costs `128` multiplications to compute and `152` to check! Reconciling intake with $c = 1$ requires **Blanch-style cross-sheet batch checks** and **committed secret weight sketches** ($s = u^\top A$, costing $c(k+r)$ for a $rk/(r+k)$ saving independent of $c$).
+An honest audit of what Wave 1 got wrong (including structural blind spots caught in external review), what Wave 2 replaced with real code and measurements, and what still does not hold water today.
 
 ---
 
-## 2. The Succinct End-to-End Prover (`src/prover.rs`) Does Not Exist Yet
+## 1.Resolved in Wave 2
 
-`PROTOCOL.md` §4 specifies the full succinct forward-pass proof $\pi$ against a 32-byte model commitment $\mathsf{com}(W)$, and `src/sumcheck.rs` implements the building blocks—**but `src/prover.rs` and the `femtosecond` CLI do not exist yet.**
-
-Until `femtosecond verify` checks a real proof file against a 32-byte $\mathsf{com}(W)$, prompt tokens, and claimed logits *without* reading `stories260K.bin` or replaying any worksheet, the succinct-proof half of the README is still a specification, not a working artifact.
-
----
-
-## 3. "Crowd Execution" Is Still One Rust Loop Pretending to Be 5,285 People
-
-`execute_forward_pass_by_worksheets` in `src/worksheet.rs` slices every matrix multiplication and layer stage into stateless `Request` / `Response` structs and runs every intake check—**inside one in-process loop**:
-- Only **`MatmulTile`** currently has a printable human Markdown/ASCII renderer and parser (`render_human_sheet` / `parse_completed_sheet`). `RmsNormSheet`, `AttentionHeadSheet`, and `SwiGluSheet` are still in-memory Rust structs with no printable human sheet format or text parser, and the 200-entry base-100 exponential postcard (`ExpPostcard`) is not yet rendered as a printable back-of-sheet reference card.
-- There is no stateless file/HTTP work-packet server (`claim-tile` / `submit-tile`) yet, and no timed trial of an actual human working an `8×16×8` tile by hand or abacus.
-
----
-
-## 4. Only `MatmulTile` (and Long-Context Attention) Is Truly Sublinear at Intake
-
-We should not blur *fewer multiplications* with *zero long divisions*:
-- **`MatmulTile` (>98% of FLOPs)** genuinely cuts multiplications by **$3.20\times$** at intake (`1,024` participant muls vs. `320` Freivalds checker muls).
-- **`AttentionHeadSheet`** cuts $O(T^2 d_h)$ inner products to $O(T d_h + T^2)$ via causal prefix Freivalds probes, which wins for larger $T$ and $d_h$ (`stories15M`, $d_h = 48$), though at tiny $T$ the constant factor of checking RoPE + postcard products dominates.
-- **`RmsNormRow` and `SwiGluTile` (<2% of FLOPs)** eliminate *iterative square roots and 5-digit long divisions* (`worker_divs_or_sqrts` $\to 0$), replacing them with monotone brackets and Euclidean remainder multiplications, **while repeating the linear $O(d)$ squarings and postcard multiplications**. Calling all four worksheet types "sublinear" without that distinction is sloppy.
+1. **~~Hand-rolled zero-dependency crypto (`sha256.rs`, `field.rs`, `pcs.rs`)~~ → Deleted (`6dd989d`)**:
+   Replaced by upstream [`provekit-whir 0.2`](https://crates.io/crates/provekit-whir), [`provekit-spongefish 0.2`](https://crates.io/crates/provekit-spongefish), `ark-ff` / `ark-poly` / `ark-serialize` `0.6`, `blake3`, and `sha2`. See [`BACKEND.md`](BACKEND.md) for the exact evidence from `zkml-research/docs/VERDICTS.md`.
+2. **~~One post-hoc machine proof after 339 years (`src/prover.rs` missing)~~ → Live incremental WHIR step certificates (`ACCUMULATOR.md`, `src/accumulator.rs`)**:
+   `femtosecond commit-model`, `prove-run`, and `verify` now publish an atomically renamed, standalone verifiable prefix checkpoint after the embedding, after each layer, and after the classifier, dropping prior step Merkle witnesses and supporting prover restart from a 32-byte boundary root + activation snapshot (`37 ms` layer-1 verify, `184 ms` full `stories260K` verify matching all 512 worksheet logits).
+3. **~~Freivalds collapses at $c = 1$ single-token decoding, and fidelity numbers lived in an untracked scratch file~~ → Sketched + Blanch intake & reproducible 10-prompt suite (`INTAKE.md`, `src/intake.rs`, `src/bin/measure_fidelity.rs`)**:
+   At `8×16×1`, worker work is `128` multiplications and naive Freivalds is `152`. `src/intake.rs` implements Blanch cross-sheet batch bisection (`32`–`40` muls/sheet), committed left-hand weight sketches (`24` muls/sheet, $5.33\times$ saving at $c=1$), adaptive rejection leakage bounds, `KvCache` worksheet decoding verified against full-prefix replay, printable blank/completed sheets + parsers for all four Llama-2 worksheet types, and reproducible 10-prompt tables (`184/185` top-1 on `stories260K`, `101/103` on `stories15M`).
+4. **~~Treating an unmodified 2023 GPU checkpoint as a virtue~~ → Co-designed zero-multiplication model trained from scratch (`HAND_MODEL.md`, `src/hand_model.rs`, `src/bin/train_hand_model.rs`)**:
+   Trained a 4-layer, 98,816-parameter causal TinyStories model (`examples/hand_stories_model.json`) built for ternary addition, power-of-10 $L_1$ `DecNorm`, unit-slope ALiBi dilated attention, and one 199-entry quarter-square postcard (**`0` multiplications, `0` divisions, `0` square roots** for both worker and intake clerk, **`6.67`** held-out paper perplexity vs. **`6.66`** for its float twin and **`12.30`** for an interpolated bigram).
+5. **~~No human ever touches the proof~~ → Machine-free paper interactive proof (`HUMAN_VERIFIER.md`, `src/human_ip.rs`)**:
+   Implemented over $p = 999{,}983$ (`10^6 ≡ 17`) and $\mathbb{E} = \mathbb{F}_p[u]/(u^3 - u - 1)$ with physical d10 dice, streaming printed-book verification, printable verifier booklet, and blind cross-family adversarial audits (`Devin`, `Claude Opus 5.5`).
 
 ---
 
-## 5. Online Grinding & Coordinator Trust in `intake_secret_seed`
+## 2. What Is Still Real Horseshit or Open Right Now
 
-In `verify_matmul_tile_intake`, the 8-element Freivalds vector $v \in \{1, \dots, 1024\}^8$ is squeezed from a Fiat–Shamir transcript seeded with `intake_secret_seed` and the response:
-- For a physically mailed paper worksheet checked against fresh dice rolled *after* hand-in, error $\le 1/1024$ per probe is fine.
-- Against a **scripted** lazy participant: if `intake_secret_seed` were ever public before submission close, $1/1024$ ($2^{-10}$) could be ground in microseconds by varying free-text `annotation` strings; and if `intake_secret_seed` stays private to the intake clerk, outsiders have to trust the clerk didn't collude with workers (which is why the global succinct proof $\pi$ is mandatory, and why intake itself should commit submissions into an append-only Merkle Mountain Range *before* drawing a public post-close beacon, as `Selvage` does in [`minidregg`](https://github.com/emberian/minidregg) and [`dregg`](https://github.com/emberian/dregg)). For machine intake, drawing $v$ over 64-bit integers (fitting cleanly in `i128` since $16 \cdot 10^{12} \cdot 2^{64} < 2^{112} < 2^{127}$) upgrades single-probe soundness from $2^{-10}$ to $2^{-64}$ at **zero** extra multiplications.
+### 2.1 Zero Timed Human Paper Sessions
+Every operation count in [`INTAKE.md`](INTAKE.md), [`HAND_MODEL.md`](HAND_MODEL.md), and [`HUMAN_VERIFIER.md`](HUMAN_VERIFIER.md) is an exact count of additions, multiplications, shifts, and table lookups—**not** a stopwatch measurement of an actual person with a pencil, erasure marks, page turns, and fatigue. As the blind framing report (`reviews/2026-11-28-gpt-6.2-astra-blind-framing.md` §3) notes, whether a clerk card saves real human wall-clock time depends on physical table-indexing speed (`< 5.31 s/action` break-even in its ternary discrete-log desk model). One timed trial of a real person completing `examples/hand_worksheets/in-blank.md` and `examples/sample_worksheets/matmul-blank.md` will replace every assumed seconds-per-op figure in this repo.
 
----
+### 2.2 Custodial $\Theta(\text{trace})$ Packet on Llama-2 vs. Zero-Packet Top-Down GKR
+On unmodified `stories260K` (`RMSNorm` reciprocal square root + variable-divisor `Softmax`), the Pass-1 paper interactive proof (`human_ip::run`) leaves quotients, remainders, and lookup outputs as custodial first-flight witness wires. As both `HUMAN_VERIFIER.md` and [`reviews/2026-11-28-devin-blind-human-ip-review.md`](reviews/2026-11-28-devin-blind-human-ip-review.md) prove, any commitment-free protocol over unencoded existential witness wires has an unconditional $\Omega(\text{trace})$ verifier-read lower bound (`~80k` integers at $T = 2$). Achieving **zero-packet** $|W| + O(|x| + |y|) + \operatorname{polylog}$ verifier cost without cryptography requires top-down GKR over a **deterministic** layered circuit $C(W, x) = y$ (where `HandModel`'s division-free, sqrt-free design shines) or a physical low-degree-extended paper PCP.
 
-## 6. Prefilling One Token vs. Thinking Across Many Tokens (KV-Cache Commitments)
+### 2.3 Prefix Growth in `provekit-whir` vs. True Recursive IVC Compression
+`StepAccumulator` (`src/accumulator.rs`) gives a genuine, weight-free public certificate after every layer (`37 ms`–`184 ms` verify) and drops earlier Merkle witnesses from prover RAM, **but** the checkpoint appends one `StepProof` per completed layer (~820 KB/layer on `stories260K`) and re-settles the accumulated static-weight linear forms at each snapshot rather than recursively verifying a prior WHIR verifier inside a SNARK circuit. Over 5–80 layers of a single forward pass that linear prefix is small (a few megabytes); across millions of autoregressive tokens over centuries it would grow linearly unless periodically folded through a recursive circuit or checkpointed at model/cache boundaries.
 
-Running `stories260K` ($T = 18$, 4,545 `LastPosition` matmul sheets) or `stories15M` ($T = 15$, 97,000 `LastPosition` matmul sheets) produces **one next token** (`" She"`).
-- Re-running the entire prompt from scratch for token $T+1, T+2, \dots$ wastes $O(T^2)$ crowd labor.
-- A real multi-token crowd thought needs **incremental KV-cache commitments** $\mathsf{com}(K_{1..T}, V_{1..T})$ so each new token decodes a **single column** ($T_{\text{step}} = 1$, cutting `stories15M` per-token work by $15\times$ to ~6,500 tiles/token) while proving against the prior step's committed KV state.
+### 2.4 Scale of the Co-Designed Hand Model (`98.8K` Params, `512` Vocab)
+`examples/hand_stories_model.json` proves the arithmetic thesis end-to-end—real AdamW + STE QAT gradients, `6.67` vs. `6.66` float-twin perplexity, legible TinyStories sentences, and zero multiplications—at toy TinyStories scale (`dim = 64`, `4` layers, `512`-token vocabulary, greedy loops past ~30 tokens). Scaling the exact same ternary + `DecNorm` + quarter-square architecture to a 15M–100M parameter checkpoint trained on a full GPU corpus is straightforward engineering, not yet run here.
 
----
-
-## 7. Milli-Float Quantization vs. Ternary (`BitNet b1.58`) or `MXFP4` Models
-
-1. **Trusted offline quantization**: $\mathsf{com}(W)$ binds the milli-quantized integer checkpoint $\hat{W} = \operatorname{round}(1000 w)$, not the raw IEEE binary32 checkpoint bytes (`stories260K.bin`). Anyone can deterministically recompute $\mathsf{com}(W)$ from the `.bin` file to audit the coordinator's commitment, so this is reproducible, not secret—still, the boundary should be explicit.
-2. **Human multiplication tax**: Multiplying 2-to-3-digit weights (`median 24..103`) by 3-to-4-digit activations is doable by hand, whereas a native ternary **BitNet b1.58** model ($W_{i,j} \in \{-1, 0, +1\}$) or block-scaled **`MXFP4`** model replaces all 1,024 multiplications per `8×16×8` tile with **pure signed addition and subtraction** on paper (zero multiplications; actual human wall-clock speedup remains unmeasured until timed on a real person).
+### 2.5 Physical Bulletin Boards & Multi-Century Custody
+Both `BulletinBoard` (`src/intake.rs`) and `StepAccumulator` (`src/accumulator.rs`) prove mathematical integrity relative to a published root and beacon. They do **not** by themselves prevent split views, withheld sheets, or beacon manipulation without an external witnessed bulletin board—and as Lacki's 2004 story reminds us, even an ironclad proof that $y = F(W, x)$ never proves that the sponsors' $W$ was really an Archailect.
