@@ -1,0 +1,101 @@
+{
+  "protocol": "femtosecond.incremental.whir.v1",
+  "config": {
+    "dim": 64,
+    "hidden_dim": 172,
+    "n_layers": 5,
+    "n_heads": 8,
+    "n_kv_heads": 4,
+    "vocab_size": 512,
+    "seq_len": 512,
+    "shared_weights": true
+  },
+  "root": "8e363e2b3272f171f00d81013a14799e8c488e7373ce875af1f93057970bd500",
+  "verification_summary": {
+    "model": "stories260K",
+    "field": "Field128",
+    "embedding": "Identity",
+    "pcs": "provekit-whir 0.2.0",
+    "hash": "BLAKE3",
+    "unique_decoding": true,
+    "security_level": 100,
+    "pow_bits": 12,
+    "weight_tensors": 49,
+    "weight_arena_elements": 524288,
+    "prompt": "Once upon a time, there was a little girl named Lily.",
+    "tokens": [
+      1,
+      441,
+      416,
+      331,
+      407,
+      261,
+      378,
+      432,
+      383,
+      286,
+      261,
+      376,
+      298,
+      315,
+      421,
+      395,
+      317,
+      426
+    ],
+    "output_mode": "last-position",
+    "commit_model": {
+      "quantize_and_commit_ms": 1004,
+      "including_state_and_manifest_write_ms": 1407,
+      "prover_state_bytes": 40403194
+    },
+    "first_layer": {
+      "steps_verified": 2,
+      "layers_completed": 1,
+      "boundary": "45fdf576031e1adec46144e0bf045b7e703dd9eac92292a4efb5fe254e81d303",
+      "boundary_state_bytes": 16392,
+      "proof_bytes": 1397751,
+      "sha256": "4de77663216e744a695ca25cf5dce7134e52c37c3900d92a07efb609b634a04a",
+      "prove_run_ms": 21664,
+      "verify_ms": 37
+    },
+    "classifier": {
+      "steps_verified": 7,
+      "layers_completed": 5,
+      "resumed_after_layer": 1,
+      "proof_bytes": 4981038,
+      "sha256": "38e28e849a03b89b6bceeb15c58f70ae8e5418bad716bcab7a53ec84c2bcd833",
+      "resumed_prove_run_ms": 92194,
+      "both_prove_runs_ms": 113858,
+      "verify_ms": 184,
+      "reference_logits_matched": 512,
+      "raw_logits_blake3_ark_compressed": "73b5323cd13438ce3be1025aec70b1e6d55cc706f4754670f9e148b6d4fb794c",
+      "top_id": 338,
+      "top_piece": " She",
+      "top_raw_logit": 17666054
+    },
+    "published_prefix_bytes": [
+      568564,
+      1397751,
+      2219994,
+      3043677,
+      3869600,
+      4697891,
+      4981038
+    ],
+    "step_compute_reduce_open_and_check_ms": [
+      112,
+      16048,
+      21824,
+      21605,
+      19610,
+      17314,
+      55
+    ],
+    "measurement": {
+      "profile": "release",
+      "rayon_threads": 8,
+      "memory_limit_gib": 16
+    }
+  }
+}

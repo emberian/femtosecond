@@ -1,3 +1,4 @@
+pub mod accumulator;
 pub mod intake;
 pub mod model;
 pub mod sumcheck;
