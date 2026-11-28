@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use femtosecond::{
     accumulator::{
-        commit_model_weights, verify, Checkpoint, ModelManifest, StepAccumulator, WeightState,
+        commit_model_weights, size_report, verify, verify_extension, Checkpoint, ModelManifest, StepAccumulator, WeightState,
     },
     model::{Fp32Weights, Tokenizer},
 };
@@ -46,7 +46,7 @@ enum Command {
         checkpoint_after_layer: Option<usize>,
         #[arg(long, value_enum, default_value = "last-position")]
         output_mode: Mode,
-        /// Resume a published checkpoint using its saved activation array.
+        /// Resume a published checkpoint, or a bare head, using its saved activation array.
         #[arg(long, requires = "resume_boundary")]
         resume: Option<PathBuf>,
         #[arg(long, requires = "resume")]
@@ -56,8 +56,28 @@ enum Command {
         boundary_state: Option<PathBuf>,
         #[arg(long)]
         out: PathBuf,
+        /// Also publish the bounded head (the checkpoint without its step records) after every step.
+        #[arg(long)]
+        head_out: Option<PathBuf>,
     },
     Verify {
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long)]
+        proof: PathBuf,
+        /// A head this verifier already checked. Only the step records after it are then read.
+        #[arg(long)]
+        from: Option<PathBuf>,
+    },
+    /// Drop the step records of a checkpoint and keep its bounded head.
+    Head {
+        #[arg(long)]
+        proof: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Verify a checkpoint and print its byte accounting by component as JSON.
+    Inspect {
         #[arg(long)]
         manifest: PathBuf,
         #[arg(long)]
@@ -115,6 +135,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             resume_boundary,
             boundary_state,
             out,
+            head_out,
         } => {
             let w = Fp32Weights::load_llama2c_bin(&model)?.quantize_milli();
             let state = WeightState::load(&w_state)?;
@@ -137,6 +158,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 {
                     return Err("resume instance mismatch".into());
                 }
+                // A standalone checkpoint is cheap to check before extending it.
+                // A bare head cannot be checked here: its holder verified it.
+                if pf.first() == 0 {
+                    verify(&state.manifest, &pf)?;
+                }
                 StepAccumulator::resume(&w, &state, pf, &fs::read(resume_boundary.unwrap())?)?
             } else {
                 StepAccumulator::new(&w, &state, &tokens, all)?
@@ -158,11 +184,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 publish(&out, &bytes)?;
+                let head = pf.without_records().to_bytes();
+                if let Some(path) = &head_out {
+                    publish(path, &head)?;
+                }
                 eprintln!(
-                    "step={} reduction_and_openings_ms={} checkpoint_bytes={} elapsed_ms={}",
+                    "step={} reduction_and_openings_ms={} checkpoint_bytes={} head_bytes={} elapsed_ms={}",
                     run.steps() - 1,
                     step_ms,
                     bytes.len(),
+                    head.len(),
                     start.elapsed().as_millis()
                 );
                 if run.steps() == stop {
@@ -170,10 +201,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        Command::Verify { manifest, proof } => {
+        Command::Inspect { manifest, proof } => {
             let m: ModelManifest = serde_json::from_slice(&fs::read(manifest)?)?;
             let pf = Checkpoint::from_bytes(&fs::read(proof)?)?;
-            verify(&m, &pf)?;
+            println!("{}", serde_json::to_string_pretty(&size_report(&m, &pf)?)?);
+        }
+        Command::Head { proof, out } => {
+            let pf = Checkpoint::from_bytes(&fs::read(proof)?)?;
+            publish(&out, &pf.without_records().to_bytes())?;
+        }
+        Command::Verify {
+            manifest,
+            proof,
+            from,
+        } => {
+            let m: ModelManifest = serde_json::from_slice(&fs::read(manifest)?)?;
+            let pf = Checkpoint::from_bytes(&fs::read(proof)?)?;
+            match from {
+                Some(path) => {
+                    let trusted = Checkpoint::from_bytes(&fs::read(path)?)?;
+                    verify_extension(&m, trusted.head(), &pf)?
+                }
+                None => verify(&m, &pf)?,
+            }
             let result = if pf.logits().is_empty() {
                 format!("boundary={}", hex::encode(pf.boundary()))
             } else {
@@ -189,12 +239,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )
             };
             println!(
-                "verified {} layers={}/{} mode={} tokens={:?} {result} total_ms={}",
+                "verified {} records={}..{} layers={}/{} mode={} tokens={:?} {result} total_ms={}",
                 if pf.logits().is_empty() {
                     "prefix"
                 } else {
                     "classifier"
                 },
+                pf.first(),
+                pf.steps(),
                 (pf.steps() - 1).min(m.config.n_layers),
                 m.config.n_layers,
                 if pf.all_positions() {

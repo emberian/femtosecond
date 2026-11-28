@@ -1,5 +1,5 @@
 {
-  "protocol": "femtosecond.incremental.whir.v1",
+  "protocol": "femtosecond.incremental.whir.v2",
   "config": {
     "dim": 64,
     "hidden_dim": 172,
@@ -45,8 +45,8 @@
     ],
     "output_mode": "last-position",
     "commit_model": {
-      "quantize_and_commit_ms": 1004,
-      "including_state_and_manifest_write_ms": 1407,
+      "quantize_and_commit_ms": 82,
+      "including_state_and_manifest_write_ms": 210,
       "prover_state_bytes": 40403194
     },
     "first_layer": {
@@ -54,20 +54,26 @@
       "layers_completed": 1,
       "boundary": "45fdf576031e1adec46144e0bf045b7e703dd9eac92292a4efb5fe254e81d303",
       "boundary_state_bytes": 16392,
-      "proof_bytes": 1397751,
-      "sha256": "4de77663216e744a695ca25cf5dce7134e52c37c3900d92a07efb609b634a04a",
-      "prove_run_ms": 21664,
-      "verify_ms": 37
+      "proof_bytes": 1087707,
+      "sha256": "4f02b92ee0d2bdfee6a4c4dced1d71828e292bb5307d3a3759d6ab864b5f8780",
+      "head_bytes": 321507,
+      "head_sha256": "76b95f333d66d9ea758e42a2b1b63b48c462ad52396920e1769c1124bfbb7bef",
+      "accumulator_bytes": 609,
+      "prove_run_ms": 1597,
+      "verify_ms": 22
     },
     "classifier": {
       "steps_verified": 7,
       "layers_completed": 5,
       "resumed_after_layer": 1,
-      "proof_bytes": 4981038,
-      "sha256": "38e28e849a03b89b6bceeb15c58f70ae8e5418bad716bcab7a53ec84c2bcd833",
-      "resumed_prove_run_ms": 92194,
-      "both_prove_runs_ms": 113858,
-      "verify_ms": 184,
+      "proof_bytes": 3558423,
+      "sha256": "40263482cb56e4a73793f4561f9e678cd89eb32345bebdb739ab7bed0702a8ea",
+      "head_bytes": 237955,
+      "head_sha256": "6b06d182078829539c36b955f03a8138bd79a4947aa7d8ecba04c46389c9ff4e",
+      "accumulator_bytes": 409,
+      "resumed_prove_run_ms": 5652,
+      "both_prove_runs_ms": 7249,
+      "verify_ms": 69,
       "reference_logits_matched": 512,
       "raw_logits_blake3_ark_compressed": "73b5323cd13438ce3be1025aec70b1e6d55cc706f4754670f9e148b6d4fb794c",
       "top_id": 338,
@@ -75,6 +81,40 @@
       "top_raw_logit": 17666054
     },
     "published_prefix_bytes": [
+      515535,
+      1087707,
+      1657623,
+      2232275,
+      2802319,
+      3376683,
+      3558423
+    ],
+    "step_compute_reduce_open_and_check_ms": [
+      43,
+      1227,
+      1438,
+      1229,
+      1097,
+      1144,
+      51
+    ],
+    "extension_from_first_layer_head": {
+      "records": "2..7",
+      "resumed_from": "head and activation array only",
+      "proof_bytes": 2792223,
+      "sha256": "f42fc6c8cdaee9c0e34aad06de7971e7a61fbb330254332712a2f4aafd5d6449",
+      "verify_from_head_ms": 63
+    },
+    "published_head_bytes": [
+      322451,
+      321507,
+      318595,
+      319651,
+      318627,
+      319907,
+      237955
+    ],
+    "previous_format_v1_prefix_bytes": [
       568564,
       1397751,
       2219994,
@@ -83,18 +123,9 @@
       4697891,
       4981038
     ],
-    "step_compute_reduce_open_and_check_ms": [
-      112,
-      16048,
-      21824,
-      21605,
-      19610,
-      17314,
-      55
-    ],
     "measurement": {
       "profile": "release",
-      "rayon_threads": 8,
+      "rayon_threads": 6,
       "memory_limit_gib": 16
     }
   }

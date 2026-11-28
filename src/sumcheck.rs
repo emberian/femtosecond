@@ -9,6 +9,10 @@
 use crate::transcript_hash::Transcript;
 use ark_ff::PrimeField;
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
+use rayon::prelude::*;
+
+/// Inner-product rounds at least this wide run on the Rayon pool.
+const PARALLEL_ROUND: usize = 1 << 12;
 
 /// Evaluate `eq(r, x) = \prod_{j=0}^{d-1} (r_j x_j + (1 - r_j)(1 - x_j))`.
 /// Convention: `r[0]` corresponds to the least-significant bit of hypercube index `b`.
@@ -350,33 +354,39 @@ fn fold_inner_product_rounds<F: PrimeField>(
 
     for bit in (0..log_k).rev() {
         let half = 1usize << bit;
-        let mut y0 = F::ZERO;
-        let mut y1 = F::ZERO;
-        let mut y2 = F::ZERO;
-        for u in 0..half {
+        let term = |u: usize| {
             let a0 = a_vec[u];
             let a1 = a_vec[u + half];
             let b0 = b_vec[u];
             let b1 = b_vec[u + half];
-            y0 += a0 * b0;
-            y1 += a1 * b1;
             let a2 = a1 + a1 - a0;
             let b2 = b1 + b1 - b0;
-            y2 += a2 * b2;
-        }
+            (a0 * b0, a1 * b1, a2 * b2)
+        };
+        let add = |x: (F, F, F), y: (F, F, F)| (x.0 + y.0, x.1 + y.1, x.2 + y.2);
+        let zero = (F::ZERO, F::ZERO, F::ZERO);
+        // Field addition is exact, so the parallel sum equals the serial one.
+        let (y0, y1, y2) = if half >= PARALLEL_ROUND {
+            (0..half).into_par_iter().map(term).reduce(|| zero, add)
+        } else {
+            (0..half).map(term).fold(zero, add)
+        };
         let poly = QuadPoly { y0, y1, y2 };
         transcript.absorb_field_slice(tag, &poly.to_array());
         rounds.push(poly);
 
         let r: F = transcript.squeeze_field(tag);
         r_k[bit] = r;
-        let one_minus_r = F::ONE - r;
-        for u in 0..half {
-            a_vec[u] = a_vec[u] * one_minus_r + a_vec[u + half] * r;
-            b_vec[u] = b_vec[u] * one_minus_r + b_vec[u + half] * r;
+        for v in [&mut a_vec, &mut b_vec] {
+            let (lo, hi) = v.split_at_mut(half);
+            let bind = |(l, h): (&mut F, &F)| *l += r * (*h - *l);
+            if half >= PARALLEL_ROUND {
+                lo.par_iter_mut().zip(hi.par_iter()).for_each(bind);
+            } else {
+                lo.iter_mut().zip(hi.iter()).for_each(bind);
+            }
+            v.truncate(half);
         }
-        a_vec.truncate(half);
-        b_vec.truncate(half);
     }
 
     let a_eval = a_vec[0];

@@ -1,5 +1,10 @@
 //! Incremental fixed-point inference certificates. The verifier constructs the tensor
 //! schedule from the instance. Only commitments and sumcheck messages cross the wire.
+//!
+//! The running accumulator (`State`) has a size independent of the number of steps:
+//! every claim on the static weights is folded into one evaluation claim, and each
+//! step's trace is opened before the step returns. A `Head` settles the accumulator.
+//! The step records are needed only by a verifier that has not checked an earlier head.
 use crate::model::{
     isqrt_u128, ArenaSlice, ExpPostcard, ModelConfig, PowerOfTwoArena, QuantizedWeights,
 };
@@ -11,6 +16,7 @@ use crate::worksheet::{
 };
 use ark_ff::{AdditiveGroup, Field};
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, collections::BTreeMap, fs, path::Path};
 use whir::algebra::{
@@ -27,7 +33,7 @@ use whir::{
 
 type Result<T, E = String> = std::result::Result<T, E>;
 type Root = [u8; 32];
-const VERSION: &str = "femtosecond.incremental.whir.v1";
+const VERSION: &str = "femtosecond.incremental.whir.v2";
 const MAX_LOG: usize = 28;
 fn field(x: i128) -> F {
     if x < 0 {
@@ -433,10 +439,8 @@ impl Opening {
         })
     }
 }
-fn opening_session(context: Root, root: Root, claims: &[Claim]) -> Root {
-    let mut h = blake3::Hasher::new_derive_key("femtosecond WHIR opening v1");
-    h.update(&context);
-    h.update(&root);
+fn claims_digest(claims: &[Claim]) -> Root {
+    let mut h = blake3::Hasher::new_derive_key("femtosecond claim list v2");
     h.update(&(claims.len() as u64).to_le_bytes());
     for c in claims {
         h.update(&encode(&c.slice.lift_point(&c.point)));
@@ -444,25 +448,54 @@ fn opening_session(context: Root, root: Root, claims: &[Claim]) -> Root {
     }
     *h.finalize().as_bytes()
 }
-fn open_committed(c: &Committed, claims: &[Claim], context: Root) -> Opening {
-    let cfg = params(c.values.len());
-    let session = opening_session(context, c.root, claims);
+// Bytes hashed by `claims_digest`: the serialized points carry a length prefix.
+fn claims_digest_len(claims: &[Claim]) -> usize {
+    let elem = F::ZERO.compressed_size();
+    8 + claims
+        .iter()
+        .map(|c| 8 + (c.slice.total_log2 as usize + 1) * elem)
+        .sum::<usize>()
+}
+// `evals` is row-major: one row per claim point, one column per commitment.
+// The `value` field of each claim is ignored here.
+fn opening_session(context: Root, roots: &[Root], points: &[Claim], evals: &[F]) -> Root {
+    let mut h = blake3::Hasher::new_derive_key("femtosecond WHIR opening v2");
+    h.update(&context);
+    h.update(&(roots.len() as u64).to_le_bytes());
+    for r in roots {
+        h.update(r);
+    }
+    h.update(&(points.len() as u64).to_le_bytes());
+    for c in points {
+        h.update(&encode(&c.slice.lift_point(&c.point)));
+    }
+    h.update(&encode(&evals.to_vec()));
+    *h.finalize().as_bytes()
+}
+/// One WHIR argument for equally sized committed vectors. Upstream combines the
+/// vectors by a random linear combination, opens every initial Merkle tree at
+/// the same query positions and runs the later rounds once.
+fn open_batch(cs: &[&Committed], points: &[Claim], evals: &[F], context: Root) -> Opening {
+    let cfg = params(cs[0].values.len());
+    let roots: Vec<_> = cs.iter().map(|c| c.root).collect();
+    let session = opening_session(context, &roots, points, evals);
     let ds = DomainSeparator::protocol(&cfg)
         .session(&session)
         .instance(&Empty);
     let mut p = ProverState::new_std(&ds);
-    p.prover_message(&hash::Hash(c.root));
-    let values: Vec<_> = claims.iter().map(|q| q.value).collect();
-    let forms = claims
+    for r in &roots {
+        p.prover_message(&hash::Hash(*r));
+    }
+    let forms = points
         .iter()
         .map(|q| Box::new(q.clone()) as Box<dyn LinearForm<F>>)
         .collect();
     let _ = cfg.prove(
         &mut p,
-        vec![Cow::Borrowed(&c.values)],
-        vec![Cow::Borrowed(&c.witness)],
+        cs.iter().map(|c| Cow::Borrowed(c.values.as_slice())).collect(),
+        cs.iter().map(|c| Cow::Borrowed(&c.witness)).collect(),
         forms,
-        Cow::Owned(values),
+        Cow::Borrowed(evals),
     );
     let proof = p.proof();
     Opening {
@@ -480,6 +513,39 @@ fn open_committed(c: &Committed, claims: &[Claim], context: Root) -> Opening {
         },
     }
 }
+fn verify_batch(
+    n: usize,
+    roots: &[Root],
+    points: &[Claim],
+    evals: &[F],
+    context: Root,
+    pf: &Opening,
+) -> Result<()> {
+    if !pf.narg.starts_with(&roots.concat()) {
+        return Err("WHIR root mismatch".into());
+    }
+    let cfg = params(n);
+    let session = opening_session(context, roots, points, evals);
+    let ds = DomainSeparator::protocol(&cfg)
+        .session(&session)
+        .instance(&Empty);
+    let proof = pf.upstream()?;
+    let mut v = VerifierState::new_std(&ds, &proof);
+    let err = |_| "WHIR opening rejected".to_string();
+    let mut coms = vec![];
+    for _ in roots {
+        coms.push(cfg.receive_commitment(&mut v).map_err(err)?);
+    }
+    cfg.verify(&mut v, &coms.iter().collect::<Vec<_>>(), evals)
+        .map_err(err)?
+        .verify(points.iter().map(|q| q as &dyn LinearForm<F>))
+        .map_err(err)?;
+    v.check_eof().map_err(err)
+}
+fn open_committed(c: &Committed, claims: &[Claim], context: Root) -> Opening {
+    let values: Vec<_> = claims.iter().map(|q| q.value).collect();
+    open_batch(&[c], claims, &values, context)
+}
 fn verify_opening(
     n: usize,
     root: Root,
@@ -487,24 +553,74 @@ fn verify_opening(
     context: Root,
     pf: &Opening,
 ) -> Result<()> {
-    if !pf.narg.starts_with(&root) {
-        return Err("WHIR root mismatch".into());
-    }
-    let cfg = params(n);
-    let session = opening_session(context, root, claims);
-    let ds = DomainSeparator::protocol(&cfg)
-        .session(&session)
-        .instance(&Empty);
-    let proof = pf.upstream()?;
-    let mut v = VerifierState::new_std(&ds, &proof);
-    let err = |_| "WHIR opening rejected".to_string();
-    let com = cfg.receive_commitment(&mut v).map_err(err)?;
     let values: Vec<_> = claims.iter().map(|q| q.value).collect();
-    cfg.verify(&mut v, &[&com], &values)
-        .map_err(err)?
-        .verify(claims.iter().map(|q| q as &dyn LinearForm<F>))
-        .map_err(err)?;
-    v.check_eof().map_err(err)
+    verify_batch(n, &[root], claims, &values, context, pf)
+}
+/// A claimed multilinear evaluation of a whole committed vector.
+#[derive(Clone, Debug, Default, PartialEq, Eq, CanonicalSerialize, CanonicalDeserialize)]
+struct Eval {
+    point: Vec<F>,
+    value: F,
+}
+impl Eval {
+    fn claim(&self) -> Claim {
+        Claim {
+            slice: full_slice(self.point.len()),
+            point: self.point.clone(),
+            value: self.value,
+        }
+    }
+}
+/// Fold an ordered list of evaluation claims on one vector of `2^bits` field
+/// elements into a single claim at a fresh point. With covector
+/// `A = sum_j gamma^j eq(z_j, .)` the list is equivalent, up to the random
+/// combination, to `<f, A> = sum_j gamma^j v_j`. An inner-product sumcheck
+/// reduces that to `f(r)` and `A(r)`, and the verifier evaluates `A(r)` itself.
+fn fold_claims(
+    tr: &mut Transcript,
+    label: &[u8],
+    bits: usize,
+    claims: &[Claim],
+    values: Option<&[F]>,
+    pf: &mut Option<MatmulSumcheckProof<F>>,
+) -> Result<Eval> {
+    if claims.is_empty() || claims.iter().any(|c| c.slice.total_log2 as usize != bits) {
+        return Err("malformed claim fold".into());
+    }
+    tr.absorb_bytes(label, &claims_digest(claims));
+    let gamma: F = tr.squeeze_field(b"claim-fold");
+    let mut coeffs = Vec::with_capacity(claims.len());
+    let mut power = F::ONE;
+    let mut total = F::ZERO;
+    for c in claims {
+        coeffs.push(power);
+        total += power * c.value;
+        power *= gamma;
+    }
+    if let Some(values) = values {
+        let mut covector = vec![F::ZERO; 1 << bits];
+        for (c, &k) in claims.iter().zip(&coeffs) {
+            c.accumulate(&mut covector, k);
+        }
+        let mut tp = tr.clone();
+        *pf = Some(
+            prove_rowdot_matmul_sumcheck(values, &covector, 1, 1 << bits, 1, &[], &[], &mut tp).0,
+        );
+    }
+    let proof = pf.as_ref().ok_or("missing claim fold")?;
+    let r = verify_rowdot_matmul_sumcheck(total, bits, &[], &[], proof, tr)?;
+    let expected: F = claims
+        .iter()
+        .zip(&coeffs)
+        .map(|(c, &k)| k * eval_eq(&c.slice.lift_point(&c.point), &r.a_point))
+        .sum();
+    if expected != r.b_eval {
+        return Err("claim fold covector mismatch".into());
+    }
+    Ok(Eval {
+        point: r.a_point,
+        value: r.a_eval,
+    })
 }
 
 // Tensor views map each source address bit to a destination bit, a constant,
@@ -1394,20 +1510,21 @@ impl Relation {
             })
             .collect()
     }
-    fn packed(&self, ids: &[Id]) -> Result<(Vec<ArenaSlice>, Option<Committed>)> {
-        let (_, slices) = layout(&ids.iter().map(|&i| 1 << self.bits(i)).collect::<Vec<_>>())?;
-        let com = if self.proving {
+    // Commit the listed columns in arena order, zero-padded to `size` elements.
+    fn packed(&self, ids: &[Id], slices: &[ArenaSlice], size: usize) -> Option<Committed> {
+        self.proving.then(|| {
             let mut arena = PowerOfTwoArena::new();
             for &i in ids {
                 arena.push(self.vals(i));
             }
-            let (v, s) = arena.finalize();
-            assert_eq!(s, slices);
-            Some(Committed::new(v))
-        } else {
-            None
-        };
-        Ok((slices, com))
+            let (mut v, s) = arena.finalize();
+            assert!(s
+                .iter()
+                .zip(slices)
+                .all(|(a, b)| (a.offset, a.log2_len) == (b.offset % size, b.log2_len)));
+            v.resize(size, F::ZERO);
+            Committed::new(v)
+        })
     }
     fn lookup_phase(&mut self, tr: &mut Transcript) -> Result<()> {
         let alpha: F = tr.squeeze_field(b"tuple");
@@ -1478,24 +1595,67 @@ struct Reductions {
     inverse_sums: Vec<F>,
     table_product: Option<MatmulSumcheckProof<F>>,
 }
+/// The record of one step. It is checked against the running state that
+/// precedes it and is not needed again once that check has passed.
 #[derive(Clone, Default, CanonicalSerialize, CanonicalDeserialize)]
 struct StepProof {
     raw: Root,
     inverse: Root,
     boundary: Root,
     reductions: Reductions,
-    raw_open: Opening,
-    inverse_open: Opening,
+    /// Folds every raw and inverse claim of this step into one point.
+    trace_fold: Option<MatmulSumcheckProof<F>>,
+    /// The raw and inverse arenas at that point.
+    trace_evals: (F, F),
+    /// One WHIR argument for both arenas.
+    trace_open: Opening,
+    /// One WHIR argument on the previous boundary, for the claims its own
+    /// step left pending together with the claims this step makes on its input.
     input_open: Option<Opening>,
-    output_open: Option<Opening>,
+    /// Folds the running weight claim and this step's weight claims into one.
+    weight_fold: Option<MatmulSumcheckProof<F>>,
 }
+/// The running accumulator. Its size does not depend on the number of steps:
+/// one transcript digest, the live activation commitment, the evaluation claims
+/// that step left on that commitment, and one evaluation claim on the weights.
+#[derive(Clone, Debug, Default, PartialEq, Eq, CanonicalSerialize, CanonicalDeserialize)]
+struct State {
+    steps: u64,
+    chain: Root,
+    boundary: Root,
+    pending: Vec<Eval>,
+    weight: Option<Eval>,
+}
+/// The bounded public object: the instance, the running accumulator and the
+/// two WHIR arguments that settle its deferred claims.
 #[derive(Clone, Default, CanonicalSerialize, CanonicalDeserialize)]
-pub struct Checkpoint {
+pub struct Head {
     tokens: Vec<u64>,
     all: bool,
-    steps: Vec<StepProof>,
+    state: State,
     logits: Vec<i64>,
+    boundary_open: Option<Opening>,
     settlement: Opening,
+}
+impl Head {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        encode(self)
+    }
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        decode(bytes)
+    }
+    pub fn steps(&self) -> usize {
+        self.state.steps as usize
+    }
+}
+/// A head together with the step records `first..head.steps()` that lead to it.
+/// With `first == 0` it is a standalone certificate. Otherwise it extends an
+/// earlier head, and a verifier that has checked that head needs nothing older.
+#[derive(Clone, Default, CanonicalSerialize, CanonicalDeserialize)]
+pub struct Checkpoint {
+    head: Head,
+    first: u64,
+    steps: Vec<StepProof>,
 }
 impl Checkpoint {
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -1504,20 +1664,48 @@ impl Checkpoint {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         decode(bytes)
     }
+    /// Number of completed steps certified by the head.
     pub fn steps(&self) -> usize {
-        self.steps.len()
+        self.head.steps()
+    }
+    /// Index of the first step whose record is carried here.
+    pub fn first(&self) -> usize {
+        self.first as usize
+    }
+    pub fn head(&self) -> &Head {
+        &self.head
+    }
+    /// The head alone, with every step record dropped.
+    pub fn without_records(&self) -> Self {
+        Self {
+            head: self.head.clone(),
+            first: self.head.state.steps,
+            steps: vec![],
+        }
+    }
+    /// Put the records of an earlier checkpoint in front of this one.
+    pub fn prepend(&mut self, earlier: &Checkpoint) -> Result<()> {
+        if earlier.head.state.steps != self.first
+            || earlier.head.tokens != self.head.tokens
+            || earlier.head.all != self.head.all
+        {
+            return Err("checkpoints are not consecutive".into());
+        }
+        self.steps = [earlier.steps.as_slice(), &self.steps].concat();
+        self.first = earlier.first;
+        Ok(())
     }
     pub fn logits(&self) -> &[i64] {
-        &self.logits
+        &self.head.logits
     }
     pub fn all_positions(&self) -> bool {
-        self.all
+        self.head.all
     }
     pub fn tokens(&self) -> &[u64] {
-        &self.tokens
+        &self.head.tokens
     }
     pub fn boundary(&self) -> Root {
-        self.steps.last().map_or([0; 32], |s| s.boundary)
+        self.head.state.boundary
     }
 }
 fn point(tr: &mut Transcript, n: usize) -> Vec<F> {
@@ -1755,35 +1943,49 @@ fn validate(c: ModelConfig, tokens: &[u64]) -> Result<Vec<usize>> {
     }
     Ok(tokens.iter().map(|&i| i as usize).collect())
 }
-fn step_transcript(chain: Root, s: usize, input: Root, pf: &StepProof, y: &[i64]) -> Transcript {
-    let mut tr = Transcript::new(b"femtosecond.incremental.step.v1");
-    tr.absorb_bytes(b"prefix", &chain);
-    tr.absorb_u64(b"step", s as u64);
-    tr.absorb_bytes(b"input", &input);
+fn step_transcript(st: &State, pf: &StepProof, y: &[i64]) -> Transcript {
+    let mut tr = Transcript::new(b"femtosecond.incremental.step.v2");
+    tr.absorb_bytes(b"prefix", &st.chain);
+    tr.absorb_u64(b"step", st.steps);
+    tr.absorb_bytes(b"input", &st.boundary);
     tr.absorb_bytes(b"output", &pf.boundary);
     tr.absorb_bytes(b"public-logits", &encode(&y.to_vec()));
     tr.absorb_bytes(b"raw", &pf.raw);
     tr
 }
+fn head_context(chain: Root) -> Root {
+    blake3::derive_key("femtosecond head settlement v2", &chain)
+}
 struct StepResult {
-    chain: Root,
-    weight: Vec<Claim>,
+    state: State,
     boundary: Option<Committed>,
     activations: Vec<i128>,
+    shape: StepShape,
+}
+/// Arena sizes (log2 field elements) and claim counts of one step's schedule.
+#[derive(Clone, Copy, Default)]
+struct StepShape {
+    trace: u32,
+    raw_claims: usize,
+    inverse_claims: usize,
+    input: (u32, usize),
+    weight_claims: usize,
+    sha256_compressions: u64,
+    claim_digest_bytes: usize,
 }
 impl Relation {
+    /// Run one step against the state that precedes it. The prover supplies the
+    /// live boundary witness and the weight vector. The verifier supplies neither.
     fn certify(
         &mut self,
         model: &ModelLayout,
-        index: usize,
-        chain: Root,
-        prior: Root,
+        st: &State,
         input: Option<&Committed>,
+        weights: Option<&[F]>,
         logits: &[i64],
         last: bool,
         pf: &mut StepProof,
     ) -> Result<StepResult> {
-        let bound_size = 1 << self.bits(if last { 0 } else { self.out });
         let mut output = None;
         let mut activations = vec![];
         if self.proving && !last {
@@ -1795,15 +1997,33 @@ impl Relation {
         if last && pf.boundary != [0; 32] {
             return Err("classifier has no successor boundary".into());
         }
+        // The raw and inverse arenas share one size so that a single WHIR
+        // argument opens both. Their claims live in one virtual arena of twice
+        // that size, raw in the lower half.
         let raw_ids = self.ids(false);
-        let (raw_l, raw) = self.packed(&raw_ids)?;
+        let sizes = |ids: &mut dyn Iterator<Item = Id>| ids.map(|i| 1 << self.bits(i)).collect();
+        let raw_sizes: Vec<usize> = sizes(&mut raw_ids.iter().copied());
+        let inv_sizes: Vec<usize> = sizes(&mut self.queries.iter().map(|q| q.index));
+        let (raw_n, mut raw_l) = layout(&raw_sizes)?;
+        let (inv_n, mut inv_l) = layout(&inv_sizes)?;
+        let size = raw_n.max(inv_n);
+        let bits = size.ilog2() + 1;
+        for s in &mut raw_l {
+            s.total_log2 = bits
+        }
+        for s in &mut inv_l {
+            s.offset += size;
+            s.total_log2 = bits
+        }
+        let raw = self.packed(&raw_ids, &raw_l, size);
         if let Some(c) = &raw {
             pf.raw = c.root
         }
-        let mut tr = step_transcript(chain, index, prior, pf, logits);
+        let mut tr = step_transcript(st, pf, logits);
         self.lookup_phase(&mut tr)?;
         let inv_ids = self.ids(true);
-        let (inv_l, inv) = self.packed(&inv_ids)?;
+        assert_eq!(inv_ids.len(), inv_l.len());
+        let inv = self.packed(&inv_ids, &inv_l, size);
         if let Some(c) = &inv {
             pf.inverse = c.root
         }
@@ -1816,49 +2036,122 @@ impl Relation {
             b.loc[id] = Some(s.clone())
         }
         let claims = self.reduce(&mut tr, &b, &mut pf.reductions)?;
+
+        let trace_claims = [claims.raw.as_slice(), &claims.inverse].concat();
+        let joint = raw
+            .as_ref()
+            .zip(inv.as_ref())
+            .map(|(r, i)| [r.values.as_slice(), &i.values].concat());
+        let folded = fold_claims(
+            &mut tr,
+            b"trace-claims",
+            bits as usize,
+            &trace_claims,
+            joint.as_deref(),
+            &mut pf.trace_fold,
+        )?;
+        drop(joint);
+        let (at, top) = folded.point.split_at(size.ilog2() as usize);
+        if let (Some(r), Some(i)) = (&raw, &inv) {
+            let eq = build_eq_table(at);
+            let dot = |v: &[F]| v.par_iter().zip(&eq).map(|(&x, &e)| x * e).sum::<F>();
+            pf.trace_evals = (dot(&r.values), dot(&i.values));
+        }
+        let (y_raw, y_inv) = pf.trace_evals;
+        if folded.value != (F::ONE - top[0]) * y_raw + top[0] * y_inv {
+            return Err("trace claim fold does not split".into());
+        }
+        tr.absorb_field_slice(b"trace-evals", &[y_raw, y_inv]);
+        let trace_point = [Eval {
+            point: at.to_vec(),
+            value: F::ZERO,
+        }
+        .claim()];
+
+        let weight_claims: Vec<Claim> = st
+            .weight
+            .iter()
+            .map(Eval::claim)
+            .chain(claims.weight.iter().cloned())
+            .collect();
+        let weight = fold_claims(
+            &mut tr,
+            b"weight-claims",
+            model.size.ilog2() as usize,
+            &weight_claims,
+            weights,
+            &mut pf.weight_fold,
+        )?;
+
+        let input_claims: Vec<Claim> = st
+            .pending
+            .iter()
+            .map(Eval::claim)
+            .chain(claims.input.iter().cloned())
+            .collect();
+        if input_claims.iter().any(|c| c.point.len() != self.bits(0)) {
+            return Err("malformed pending boundary claim".into());
+        }
+        tr.absorb_bytes(b"input-claims", &claims_digest(&input_claims));
+        tr.absorb_bytes(b"output-claims", &claims_digest(&claims.output));
         let chain = tr.squeeze_raw(b"reduced-step");
+        let sha256_compressions = tr.sha256_compressions();
+        let claim_digest_bytes = [&trace_claims, &weight_claims, &input_claims, &claims.output]
+            .map(|c| claims_digest_len(c))
+            .iter()
+            .sum();
         if self.proving {
-            pf.raw_open = open_committed(raw.as_ref().unwrap(), &claims.raw, chain);
-            pf.inverse_open = open_committed(inv.as_ref().unwrap(), &claims.inverse, chain);
-            pf.input_open = input.map(|c| open_committed(c, &claims.input, chain));
-            pf.output_open = output
-                .as_ref()
-                .map(|c| open_committed(c, &claims.output, chain));
+            pf.trace_open = open_batch(
+                &[raw.as_ref().unwrap(), inv.as_ref().unwrap()],
+                &trace_point,
+                &[y_raw, y_inv],
+                chain,
+            );
+            pf.input_open = input.map(|c| open_committed(c, &input_claims, chain));
         } else {
-            verify_opening(
-                1 << raw_l[0].total_log2,
-                pf.raw,
-                &claims.raw,
+            verify_batch(
+                size,
+                &[pf.raw, pf.inverse],
+                &trace_point,
+                &[y_raw, y_inv],
                 chain,
-                &pf.raw_open,
+                &pf.trace_open,
             )?;
-            verify_opening(
-                1 << inv_l[0].total_log2,
-                pf.inverse,
-                &claims.inverse,
-                chain,
-                &pf.inverse_open,
-            )?;
-            match (&pf.input_open, index) {
+            match (&pf.input_open, st.steps) {
                 (None, 0) => {}
                 (Some(p), i) if i > 0 => {
-                    verify_opening(1 << self.bits(0), prior, &claims.input, chain, p)?
+                    verify_opening(1 << self.bits(0), st.boundary, &input_claims, chain, p)?
                 }
                 _ => return Err("invalid input opening schedule".into()),
             }
-            match (&pf.output_open, last) {
-                (None, true) => {}
-                (Some(p), false) => {
-                    verify_opening(bound_size, pf.boundary, &claims.output, chain, p)?
-                }
-                _ => return Err("invalid output opening schedule".into()),
-            }
         }
+        let shape = StepShape {
+            trace: size.ilog2(),
+            raw_claims: claims.raw.len(),
+            inverse_claims: claims.inverse.len(),
+            input: (self.bits(0) as u32, input_claims.len()),
+            weight_claims: claims.weight.len(),
+            sha256_compressions,
+            claim_digest_bytes,
+        };
         Ok(StepResult {
-            chain,
-            weight: claims.weight,
+            state: State {
+                steps: st.steps + 1,
+                chain,
+                boundary: pf.boundary,
+                pending: claims
+                    .output
+                    .into_iter()
+                    .map(|c| Eval {
+                        point: c.point,
+                        value: c.value,
+                    })
+                    .collect(),
+                weight: Some(weight),
+            },
             boundary: output,
             activations,
+            shape,
         })
     }
 }
@@ -1869,10 +2162,10 @@ pub struct StepAccumulator<'a> {
     layout: ModelLayout,
     tokens: Vec<usize>,
     all: bool,
+    first: u64,
     steps: Vec<StepProof>,
     logits: Vec<i64>,
-    claims: Vec<Claim>,
-    chain: Root,
+    st: State,
     boundary: Option<Committed>,
     activations: Vec<i128>,
 }
@@ -1911,31 +2204,35 @@ impl<'a> StepAccumulator<'a> {
             layout,
             tokens: tokens.to_vec(),
             all: all_positions,
+            first: 0,
             steps: vec![],
             logits: vec![],
-            claims: vec![],
-            chain,
+            st: State {
+                chain,
+                ..Default::default()
+            },
             boundary: None,
             activations: vec![],
         })
     }
+    /// Number of completed steps, including any that preceded a resume.
     pub fn steps(&self) -> usize {
-        self.steps.len()
+        self.st.steps as usize
     }
-    /// Append exactly one step. Old witness columns and both Merkle trees are
-    /// dropped when this call returns.
+    /// Append exactly one step. Its witness columns and both Merkle trees are
+    /// dropped when this call returns. Nothing of an earlier step is consulted.
     pub fn advance(&mut self) -> Result<()> {
         self.append(None, None)
     }
     /// Reduce materialized matrix and attention results directly from the current layer's worksheets.
     pub fn advance_layer(&mut self, layer: &LayerExecutionTrace) -> Result<()> {
-        if !(1..=self.model.cfg.n_layers).contains(&self.steps.len()) {
+        if !(1..=self.model.cfg.n_layers).contains(&self.steps()) {
             return Err("expected a transformer layer".into());
         }
         self.append(Some(layer), None)
     }
     pub fn advance_classifier(&mut self, raw_logits: &[i64]) -> Result<()> {
-        if self.steps.len() != self.model.cfg.n_layers + 1 {
+        if self.steps() != self.model.cfg.n_layers + 1 {
             return Err("not at classifier step".into());
         }
         self.append(None, Some(raw_logits))
@@ -1946,7 +2243,7 @@ impl<'a> StepAccumulator<'a> {
         classifier: Option<&[i64]>,
     ) -> Result<()> {
         let c = self.model.cfg;
-        let step = self.steps.len();
+        let step = self.steps();
         let last = step == c.n_layers + 1;
         if step > c.n_layers + 1 {
             return Err("classifier already proved".into());
@@ -1980,13 +2277,11 @@ impl<'a> StepAccumulator<'a> {
             }
         }
         let mut pf = StepProof::default();
-        let prior = self.boundary.as_ref().map_or([0; 32], |c| c.root);
         let next = r.certify(
             &self.layout,
-            step,
-            self.chain,
-            prior,
+            &self.st,
             self.boundary.as_ref(),
+            Some(&self.state.weights.values),
             &y,
             last,
             &mut pf,
@@ -1994,43 +2289,48 @@ impl<'a> StepAccumulator<'a> {
         drop(r);
         let mut verifier =
             Relation::program(&ins, &self.layout, None, None, &y, Worksheets::default())?;
-        verifier.certify(
-            &self.layout,
-            step,
-            self.chain,
-            prior,
-            None,
-            &y,
-            last,
-            &mut pf,
-        )?;
-        self.chain = next.chain;
-        self.claims.extend(next.weight);
+        let checked = verifier.certify(&self.layout, &self.st, None, None, &y, last, &mut pf)?;
+        if checked.state != next.state {
+            return Err("prover and verifier disagree on the folded state".into());
+        }
+        self.st = next.state;
         self.boundary = next.boundary;
         self.activations = next.activations;
         self.steps.push(pf);
         self.logits = y;
         Ok(())
     }
-    /// A snapshot leaves the live accumulator available for the next layer.
+    /// A snapshot leaves the live accumulator available for the next layer. It
+    /// carries every step record this accumulator has produced or was resumed
+    /// with. `Checkpoint::without_records` reduces it to the bounded head.
     pub fn checkpoint(&self) -> Result<Checkpoint> {
-        if self.steps.is_empty() {
+        let Some(weight) = &self.st.weight else {
             return Err("no certified step".into());
-        }
-        let settlement = open_committed(&self.state.weights, &self.claims, self.chain);
-        verify_opening(
-            self.layout.size,
-            self.state.weights.root,
-            &self.claims,
-            self.chain,
-            &settlement,
-        )?;
-        Ok(Checkpoint {
+        };
+        let context = head_context(self.st.chain);
+        let pending: Vec<_> = self.st.pending.iter().map(Eval::claim).collect();
+        let head = Head {
             tokens: self.tokens.iter().map(|&i| i as u64).collect(),
             all: self.all,
-            steps: self.steps.clone(),
+            state: self.st.clone(),
             logits: self.logits.clone(),
-            settlement,
+            boundary_open: self
+                .boundary
+                .as_ref()
+                .map(|c| open_committed(c, &pending, context)),
+            settlement: open_committed(&self.state.weights, &[weight.claim()], context),
+        };
+        verify_head(
+            &self.state.manifest,
+            &self.layout,
+            self.model.cfg,
+            &self.st,
+            &head,
+        )?;
+        Ok(Checkpoint {
+            head,
+            first: self.first,
+            steps: self.steps.clone(),
         })
     }
     pub fn boundary_state(&self) -> Result<Vec<u8>> {
@@ -2045,73 +2345,305 @@ impl<'a> StepAccumulator<'a> {
                 .collect::<Vec<_>>(),
         ))
     }
-    /// Restart using the public checkpoint and just the last activation array.
+    /// Restart from a head and the activation array it commits to. No earlier
+    /// step record is read: a checkpoint reduced by `without_records` is enough.
+    /// Records that are present are carried into later checkpoints unchanged
+    /// and unchecked (use `verify` for that). The successor checks what it
+    /// will have to open: the activations against the committed boundary, and
+    /// every deferred claim against its own activations and weights.
     pub fn resume(
         model: &'a QuantizedWeights,
         state: &'a WeightState,
         pf: Checkpoint,
         values: &[u8],
     ) -> Result<Self> {
-        let (chain, claims) = verify_prefix(&state.manifest, &pf)?;
-        if pf.steps.len() > model.cfg.n_layers + 1 {
+        let Checkpoint { head, first, steps } = pf;
+        let st = head.state;
+        if st.steps != first + steps.len() as u64 {
+            return Err("checkpoint records do not end at its head".into());
+        }
+        if st.steps == 0 || st.steps > model.cfg.n_layers as u64 + 1 {
             return Err("cannot resume a completed classifier".into());
         }
-        let tokens = validate(model.cfg, &pf.tokens)?;
-        let mut run = Self::new(model, state, &tokens, pf.all)?;
+        let tokens = validate(model.cfg, &head.tokens)?;
+        let mut run = Self::new(model, state, &tokens, head.all)?;
         let xs: Vec<i64> = decode(values)?;
         if xs.len() != tokens.len().next_power_of_two() * axes(model.cfg).0.size() {
             return Err("wrong boundary dimensions".into());
         }
         run.activations = xs.into_iter().map(i128::from).collect();
         let c = Committed::new(run.activations.iter().copied().map(field).collect());
-        if c.root != pf.boundary() {
+        if c.root != st.boundary {
             return Err("resume activation commitment mismatch".into());
         }
-        run.chain = chain;
-        run.claims = claims;
+        let holds = |e: &Eval, v: &[F]| 1 << e.point.len() == v.len() && eval_mle(v, &e.point) == e.value;
+        if !st.pending.iter().all(|e| holds(e, &c.values))
+            || !st.weight.as_ref().is_some_and(|e| holds(e, &state.weights.values))
+        {
+            return Err("head carries a claim that is false for this model or boundary".into());
+        }
+        run.st = st;
         run.boundary = Some(c);
-        run.steps = pf.steps;
+        run.first = first;
+        run.steps = steps;
         Ok(run)
     }
 }
-fn verify_prefix(m: &ModelManifest, pf: &Checkpoint) -> Result<(Root, Vec<Claim>)> {
-    let root = m.root()?;
+// The decider. It settles the deferred claims of a state that the caller has
+// already derived, either from genesis or from a head it trusts.
+fn verify_head(
+    m: &ModelManifest,
+    model: &ModelLayout,
+    c: ModelConfig,
+    st: &State,
+    head: &Head,
+) -> Result<()> {
+    if head.state != *st {
+        return Err("head differs from the state its step records lead to".into());
+    }
+    let context = head_context(st.chain);
+    let weight = st.weight.as_ref().ok_or("no certified step")?;
+    verify_opening(
+        model.size,
+        m.root()?,
+        &[weight.claim()],
+        context,
+        &head.settlement,
+    )?;
+    let complete = st.steps == c.n_layers as u64 + 2;
+    match (&head.boundary_open, complete) {
+        (None, true) => Ok(()),
+        (Some(p), false) => {
+            let pending: Vec<_> = st.pending.iter().map(Eval::claim).collect();
+            let n = head.tokens.len().next_power_of_two() * axes(c).0.size();
+            verify_opening(n, st.boundary, &pending, context, p)
+        }
+        _ => Err("invalid boundary opening schedule".into()),
+    }
+}
+// Check the step records of `pf` starting from `start`, then its head.
+// `start_logits` are the logits already bound into `start` (empty unless complete).
+fn verify_from(
+    m: &ModelManifest,
+    start: &State,
+    start_logits: &[i64],
+    pf: &Checkpoint,
+) -> Result<Vec<StepShape>> {
     let c = m.config.config()?;
     let model = ModelLayout::new(c)?;
-    let tokens = validate(c, &pf.tokens)?;
-    if pf.steps.is_empty() || pf.steps.len() > c.n_layers + 2 {
+    let head = &pf.head;
+    let tokens = validate(c, &head.tokens)?;
+    let end = start.steps.saturating_add(pf.steps.len() as u64);
+    if pf.first != start.steps {
+        return Err("step records do not start at the trusted state".into());
+    }
+    if end == 0 || end > c.n_layers as u64 + 2 {
         return Err("invalid prefix length".into());
     }
-    let complete = pf.steps.len() == c.n_layers + 2;
-    if !complete && !pf.logits.is_empty() {
+    let complete = end == c.n_layers as u64 + 2;
+    if !complete && !head.logits.is_empty() {
         return Err("partial prefix cannot declare logits".into());
     }
-    let mut chain = prefix(m, &pf.tokens, pf.all)?;
-    let mut prior = [0; 32];
-    let mut claims = vec![];
-    for (step, cert) in pf.steps.iter().enumerate() {
+    if pf.steps.is_empty() && head.logits != start_logits {
+        return Err("logits differ from the trusted state".into());
+    }
+    let mut st = start.clone();
+    let mut shapes = vec![];
+    for cert in &pf.steps {
+        let step = st.steps as usize;
         let last = step == c.n_layers + 1;
-        let y = if last { pf.logits.as_slice() } else { &[] };
+        let y = if last { head.logits.as_slice() } else { &[] };
         let ins = Instance {
             c,
             tokens: &tokens,
-            all: pf.all,
+            all: head.all,
             step,
         };
         let mut r = Relation::program(&ins, &model, None, None, y, Worksheets::default())?;
-        let next = r.certify(&model, step, chain, prior, None, y, last, &mut cert.clone())?;
-        claims.extend(next.weight);
-        chain = next.chain;
-        prior = cert.boundary;
+        let next = r.certify(&model, &st, None, None, y, last, &mut cert.clone())?;
+        shapes.push(next.shape);
+        st = next.state;
     }
-    verify_opening(model.size, root, &claims, chain, &pf.settlement)?;
-    Ok((chain, claims))
+    verify_head(m, &model, c, &st, head)?;
+    Ok(shapes)
 }
-pub fn verify(manifest: &ModelManifest, pf: &Checkpoint) -> Result<()> {
+fn guarded<T>(f: impl FnOnce() -> Result<T> + std::panic::UnwindSafe) -> Result<T> {
     // Upstream debug builds assert on malformed Spongefish interaction patterns.
-    std::panic::catch_unwind(|| verify_prefix(manifest, pf))
-        .map_err(|_| "malformed WHIR transcript".to_string())??;
-    Ok(())
+    std::panic::catch_unwind(f).map_err(|_| "malformed WHIR transcript".to_string())?
+}
+fn genesis(m: &ModelManifest, pf: &Checkpoint) -> Result<State> {
+    Ok(State {
+        chain: prefix(m, &pf.head.tokens, pf.head.all)?,
+        ..Default::default()
+    })
+}
+/// Verify a standalone certificate: every step record from the embedding on,
+/// then the head. Needs the manifest and nothing else.
+pub fn verify(manifest: &ModelManifest, pf: &Checkpoint) -> Result<()> {
+    guarded(|| verify_from(manifest, &genesis(manifest, pf)?, &[], pf)).map(|_| ())
+}
+/// Verify that `pf` extends a head the caller has already verified. Only the
+/// records after that head are read, so the work and the bytes are those of
+/// the new steps, and the caller keeps nothing but the newest head.
+/// `trusted` is not re-verified here.
+pub fn verify_extension(manifest: &ModelManifest, trusted: &Head, pf: &Checkpoint) -> Result<()> {
+    if trusted.tokens != pf.head.tokens || trusted.all != pf.head.all {
+        return Err("extension is for a different instance".into());
+    }
+    guarded(|| verify_from(manifest, &trusted.state, &trusted.logits, pf)).map(|_| ())
+}
+
+/// Byte accounting of one WHIR opening, parsed from its serialized transcript.
+/// `trees` lists, per opened Merkle tree in protocol order (the initial
+/// commitments first), the query count, revealed leaf bytes and sibling-hash bytes.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct OpeningSize {
+    pub log2_size: u32,
+    pub commitments: usize,
+    pub claims: usize,
+    pub narg_bytes: usize,
+    pub hint_bytes: usize,
+    pub trees: Vec<TreeSize>,
+}
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct TreeSize {
+    pub queries: usize,
+    pub leaf_bytes: usize,
+    pub path_bytes: usize,
+    /// BLAKE3 compression-function calls the verifier makes for this tree: each
+    /// revealed leaf row is one chunk of 64-byte blocks, each parent one block.
+    /// Exact when the query positions are distinct, otherwise an upper bound.
+    pub blake3_compressions: usize,
+}
+impl OpeningSize {
+    fn measure(log2_size: u32, commitments: usize, claims: usize, pf: &Opening) -> Self {
+        let cfg = params(1 << log2_size);
+        let first = &cfg.initial_committer;
+        let mut shapes = vec![(first.in_domain_samples, first.num_cols()); commitments];
+        for r in &cfg.round_configs {
+            shapes.push((r.irs_committer.in_domain_samples, r.irs_committer.num_cols()));
+        }
+        let elem = F::ZERO.compressed_size();
+        let mut trees = vec![];
+        let mut at = 0usize;
+        let h = &pf.hints;
+        for (i, &(queries, cols)) in shapes.iter().enumerate() {
+            let cells = queries * cols;
+            if h.len() < at + 8 || h[at..at + 8] != (cells as u64).to_le_bytes() {
+                break;
+            }
+            let leaf_bytes = 8 + cells * elem;
+            let mut end = at + leaf_bytes;
+            // Sibling hashes are 32 bytes each and run up to the next tree's length prefix.
+            let next = shapes
+                .get(i + 1)
+                .map(|&(q, c)| ((q * c) as u64).to_le_bytes());
+            while end + 32 <= h.len()
+                && !next.is_some_and(|n| h.len() >= end + 8 && h[end..end + 8] == n)
+            {
+                end += 32
+            }
+            let path_bytes = end - at - leaf_bytes;
+            trees.push(TreeSize {
+                queries,
+                leaf_bytes,
+                path_bytes,
+                blake3_compressions: queries * (cols * elem).div_ceil(64)
+                    + (path_bytes / 32 + queries).saturating_sub(1),
+            });
+            at = end;
+        }
+        if at != h.len() || trees.len() != shapes.len() {
+            trees.clear();
+        }
+        Self {
+            log2_size,
+            commitments,
+            claims,
+            narg_bytes: pf.narg.len(),
+            hint_bytes: pf.hints.len(),
+            trees,
+        }
+    }
+}
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct StepSize {
+    pub step: usize,
+    pub bytes: usize,
+    pub roots_bytes: usize,
+    pub rowdot_sumcheck_bytes: usize,
+    pub gate_sumcheck_bytes: usize,
+    pub causal_sumcheck_bytes: usize,
+    pub lookup_sumcheck_bytes: usize,
+    pub claim_fold_bytes: usize,
+    /// SHA-256 compression-function calls of the step transcript (verifier side).
+    pub sha256_compressions: u64,
+    /// BLAKE3 input bytes of the digests that bind the ordered claim lists.
+    pub claim_digest_bytes: usize,
+    pub raw_claims: usize,
+    pub inverse_claims: usize,
+    pub weight_claims: usize,
+    pub trace: OpeningSize,
+    pub input: Option<OpeningSize>,
+}
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct SizeReport {
+    pub bytes: usize,
+    pub head_bytes: usize,
+    pub head_public_bytes: usize,
+    pub head_state_bytes: usize,
+    pub first: usize,
+    pub steps: Vec<StepSize>,
+    pub boundary: Option<OpeningSize>,
+    pub settlement: OpeningSize,
+}
+/// Verify a standalone checkpoint and account for every serialized byte by component.
+pub fn size_report(m: &ModelManifest, pf: &Checkpoint) -> Result<SizeReport> {
+    let shapes = guarded(|| verify_from(m, &genesis(m, pf)?, &[], pf))?;
+    let mut steps = vec![];
+    for (i, (s, shape)) in pf.steps.iter().zip(&shapes).enumerate() {
+        let r = &s.reductions;
+        steps.push(StepSize {
+            step: i,
+            bytes: s.compressed_size(),
+            roots_bytes: 96,
+            rowdot_sumcheck_bytes: r.products.compressed_size(),
+            gate_sumcheck_bytes: r.groups.compressed_size(),
+            causal_sumcheck_bytes: r.causal.compressed_size(),
+            lookup_sumcheck_bytes: r.inverse_sums.compressed_size()
+                + r.table_product.compressed_size(),
+            claim_fold_bytes: s.trace_fold.compressed_size()
+                + s.trace_evals.compressed_size()
+                + s.weight_fold.compressed_size(),
+            sha256_compressions: shape.sha256_compressions,
+            claim_digest_bytes: shape.claim_digest_bytes,
+            raw_claims: shape.raw_claims,
+            inverse_claims: shape.inverse_claims,
+            weight_claims: shape.weight_claims,
+            trace: OpeningSize::measure(shape.trace, 2, 1, &s.trace_open),
+            input: s
+                .input_open
+                .as_ref()
+                .map(|o| OpeningSize::measure(shape.input.0, 1, shape.input.1, o)),
+        });
+    }
+    let c = m.config.config()?;
+    let model = ModelLayout::new(c)?;
+    let head = &pf.head;
+    let bound = (head.tokens.len().next_power_of_two() * axes(c).0.size()).ilog2();
+    Ok(SizeReport {
+        bytes: pf.compressed_size(),
+        head_bytes: head.compressed_size(),
+        head_public_bytes: head.tokens.compressed_size() + 1 + head.logits.compressed_size(),
+        head_state_bytes: head.state.compressed_size(),
+        first: pf.first(),
+        steps,
+        boundary: head
+            .boundary_open
+            .as_ref()
+            .map(|o| OpeningSize::measure(bound, 1, head.state.pending.len(), o)),
+        settlement: OpeningSize::measure(model.size.ilog2(), 1, 1, &head.settlement),
+    })
 }
 
 impl Relation {
@@ -2299,38 +2831,180 @@ mod tests {
         let mut wrong: Vec<i64> = decode(&snapshot)?;
         wrong[0] += 1;
         assert!(StepAccumulator::resume(&w, &state, partial.clone(), &encode(&wrong)).is_err());
-        let mut run = StepAccumulator::resume(&w, &state, partial, &snapshot)?;
+        let mut run = StepAccumulator::resume(&w, &state, partial.clone(), &snapshot)?;
         run.advance_layer(&trace.layers[1])?;
         run.advance_classifier(&trace.final_logits_z)?;
         let pf = run.checkpoint()?;
         verify(&state.manifest, &pf)?;
         assert_eq!(pf.logits(), trace.final_logits_z);
-        let mut bad = pf.clone();
-        bad.logits[0] += 1;
+        let rejects = |edit: &dyn Fn(&mut Checkpoint)| {
+            let mut bad = pf.clone();
+            edit(&mut bad);
+            verify(&state.manifest, &bad).is_err()
+        };
+        assert!(rejects(&|b| b.head.logits[0] += 1));
+        assert!(rejects(&|b| b.steps[1].boundary[0] ^= 0x80));
+        assert!(rejects(&|b| b.steps.swap(1, 2)));
+        assert!(rejects(&|b| {
+            b.steps[1].trace_open.hints.pop();
+        }));
+        assert!(rejects(&|b| b.head.tokens[0] = 0));
+        assert!(rejects(&|b| b.head.all = false));
+        // The fold: every message of it, and every field of the head it leads to.
+        assert!(rejects(&|b| b.steps[1].trace_evals.0 += F::ONE));
+        assert!(rejects(&|b| {
+            let t = &mut b.steps[1].trace_evals;
+            (t.0, t.1) = (t.1, t.0)
+        }));
+        assert!(rejects(&|b| b.steps[2].trace_fold.as_mut().unwrap().a_eval += F::ONE));
+        assert!(rejects(&|b| b.steps[2].weight_fold.as_mut().unwrap().b_eval += F::ONE));
+        assert!(rejects(&|b| b.steps[0].weight_fold = None));
+        assert!(rejects(&|b| b.steps[2].input_open = b.steps[1].input_open.clone()));
+        assert!(rejects(&|b| b.steps[1].input_open = None));
+        assert!(rejects(&|b| b.head.state.weight.as_mut().unwrap().value += F::ONE));
+        assert!(rejects(&|b| b.head.state.weight.as_mut().unwrap().point[0] += F::ONE));
+        assert!(rejects(&|b| b.head.state.chain[0] ^= 1));
+        assert!(rejects(&|b| b.head.state.steps -= 1));
+        assert!(rejects(&|b| b.head.settlement = partial.head.settlement.clone()));
+        assert!(rejects(&|b| b.head = partial.head.clone()));
+        assert!(rejects(&|b| b.head.boundary_open = partial.head.boundary_open.clone()));
+        assert!(rejects(&|b| {
+            b.steps.remove(1);
+        }));
+        assert!(rejects(&|b| {
+            b.steps.pop();
+        }));
+        let mut bad = partial.clone();
+        bad.head.state.pending[0].value += F::ONE;
         assert!(verify(&state.manifest, &bad).is_err());
-        let mut bad = pf.clone();
-        bad.steps[1].boundary[0] ^= 0x80;
+        let mut bad = partial.clone();
+        bad.head.boundary_open = None;
         assert!(verify(&state.manifest, &bad).is_err());
-        let mut bad = pf.clone();
-        bad.steps.swap(1, 2);
-        assert!(verify(&state.manifest, &bad).is_err());
-        let mut bad = pf.clone();
-        bad.steps[1].inverse_open.hints.pop();
-        assert!(verify(&state.manifest, &bad).is_err());
-        let mut bad = pf.clone();
-        bad.tokens[0] = 0;
-        assert!(verify(&state.manifest, &bad).is_err());
-        let mut bad = pf.clone();
-        bad.all = false;
-        assert!(verify(&state.manifest, &bad).is_err());
-        let mut w = w.clone();
-        w.wcls.as_mut().unwrap()[0] += 1;
-        let other = commit_model_weights(&w)?;
+        let mut other_w = w.clone();
+        other_w.wcls.as_mut().unwrap()[0] += 1;
+        let other = commit_model_weights(&other_w)?;
         assert!(verify(&other.manifest, &pf).is_err());
+
+        // A successor that holds only the bounded head and the activations.
+        let head_only = partial.without_records();
+        assert!(head_only.steps.is_empty());
+        assert!(verify(&state.manifest, &head_only).is_err());
+        assert!(StepAccumulator::resume(&other_w, &other, head_only.clone(), &snapshot).is_err());
+        let mut run = StepAccumulator::resume(&w, &state, head_only.clone(), &snapshot)?;
+        run.advance_layer(&trace.layers[1])?;
+        let middle = run.checkpoint()?;
+        run.advance_classifier(&trace.final_logits_z)?;
+        let tail = run.checkpoint()?;
+        assert_eq!((tail.first(), tail.steps.len(), tail.steps()), (2, 2, 4));
+        assert_eq!(tail.logits(), trace.final_logits_z);
+        // The successor reproduces the same accumulator as the uninterrupted prover.
+        assert_eq!(tail.head.state, pf.head.state);
+        // The running state after one layer and after two has the same size.
+        assert_eq!(
+            partial.head.state.compressed_size(),
+            middle.head.state.compressed_size()
+        );
+        // A verifier that checked `partial` follows with the new records only.
+        assert!(verify(&state.manifest, &tail).is_err());
+        verify_extension(&state.manifest, partial.head(), &tail)?;
+        verify_extension(&state.manifest, partial.head(), &middle)?;
+        verify_extension(&state.manifest, middle.head(), &tail.without_records()).unwrap_err();
+        let mut last = tail.clone();
+        last.steps.remove(0);
+        last.first = 3;
+        verify_extension(&state.manifest, middle.head(), &last)?;
+        verify_extension(&state.manifest, tail.head(), &tail.without_records())?;
+        // The trusted head is the statement being extended: any other one fails.
+        verify_extension(&state.manifest, middle.head(), &tail).unwrap_err();
+        verify_extension(&state.manifest, tail.head(), &tail).unwrap_err();
+        let mut forged = partial.head.clone();
+        forged.state.weight.as_mut().unwrap().value += F::ONE;
+        verify_extension(&state.manifest, &forged, &tail).unwrap_err();
+        let mut forged = partial.head.clone();
+        forged.state.pending[0].value += F::ONE;
+        verify_extension(&state.manifest, &forged, &tail).unwrap_err();
+        let mut forged = partial.head.clone();
+        forged.state.chain[5] ^= 4;
+        verify_extension(&state.manifest, &forged, &tail).unwrap_err();
+        let mut bad = tail.clone();
+        bad.head.logits[3] -= 1;
+        verify_extension(&state.manifest, partial.head(), &bad).unwrap_err();
+        let mut bad = tail.without_records();
+        bad.head.logits[3] -= 1;
+        verify_extension(&state.manifest, tail.head(), &bad).unwrap_err();
+        // Joined to the earlier records it is a standalone certificate again.
+        let mut joined = tail.clone();
+        joined.prepend(&partial)?;
+        verify(&state.manifest, &joined)?;
+        assert!(joined.clone().prepend(&partial).is_err());
+        Ok(())
+    }
+    #[test]
+    fn claim_fold_reduces_to_one_true_evaluation() -> Result<()> {
+        let values: Vec<F> = (0..64).map(|i| field(i * i * i - 91 * i + 5)).collect();
+        let slice = |offset, log2_len| ArenaSlice {
+            offset,
+            log2_len,
+            total_log2: 6,
+        };
+        let claim = |s: ArenaSlice, seed: i128| {
+            let point: Vec<F> = (0..s.log2_len).map(|j| field(seed + 3 * j as i128)).collect();
+            let value = eval_mle(&values[s.offset..s.offset + s.len()], &point);
+            Claim {
+                slice: s,
+                point,
+                value,
+            }
+        };
+        let claims = vec![
+            claim(slice(0, 5), 7),
+            claim(slice(32, 4), -2),
+            claim(slice(48, 3), 11),
+            claim(slice(56, 0), 0),
+            claim(slice(0, 5), 19),
+        ];
+        let tr = Transcript::new(b"fold-test");
+        let mut pf = None;
+        let e = fold_claims(&mut tr.clone(), b"t", 6, &claims, Some(&values), &mut pf)?;
+        assert_eq!(e.value, eval_mle(&values, &e.point));
+        let again = fold_claims(&mut tr.clone(), b"t", 6, &claims, None, &mut pf)?;
+        assert_eq!(e, again);
+        // A false claim cannot be folded, with either the honest or a recomputed proof.
+        for i in 0..claims.len() {
+            let mut bad = claims.clone();
+            bad[i].value += F::ONE;
+            assert!(fold_claims(&mut tr.clone(), b"t", 6, &bad, None, &mut pf.clone()).is_err());
+            let mut forged = None;
+            let r = fold_claims(&mut tr.clone(), b"t", 6, &bad, Some(&values), &mut forged);
+            assert!(r.is_err());
+        }
+        // A sumcheck for the right total over a different covector: every round
+        // and the final product are consistent, and only the verifier's own
+        // evaluation of the covector tells the two apart.
+        let mut t2 = tr.clone();
+        t2.absorb_bytes(b"t", &claims_digest(&claims));
+        let gamma: F = t2.squeeze_field(b"claim-fold");
+        let mut covector = vec![F::ZERO; 64];
+        let mut k = F::ONE;
+        for c in &claims {
+            c.accumulate(&mut covector, k);
+            k *= gamma;
+        }
+        // <values, shift> = 0, so the claimed total is unchanged.
+        covector[0] += values[1];
+        covector[1] -= values[0];
+        let other = prove_rowdot_matmul_sumcheck(&values, &covector, 1, 64, 1, &[], &[], &mut t2).0;
+        let err = fold_claims(&mut tr.clone(), b"t", 6, &claims, None, &mut Some(other));
+        assert_eq!(err.unwrap_err(), "claim fold covector mismatch");
+        let mut bad = pf.clone();
+        bad.as_mut().unwrap().a_eval += F::ONE;
+        assert!(fold_claims(&mut tr.clone(), b"t", 6, &claims, None, &mut bad).is_err());
+        assert!(fold_claims(&mut tr.clone(), b"t", 6, &claims, None, &mut None).is_err());
         Ok(())
     }
     // Build a fresh two-phase proof for each false worksheet, including genuine
-    // WHIR openings of the modified arena and a new static-weight settlement.
+    // WHIR openings of the modified arenas, honest claim folds over them and a
+    // new settlement of the folded weight claim.
     fn forged_rms(
         w: &QuantizedWeights,
         state: &WeightState,
@@ -2389,27 +3063,38 @@ mod tests {
             },
         )?;
         let mut cert = StepProof::default();
-        let prior = run.boundary.as_ref().unwrap();
         let next = r.certify(
             &run.layout,
-            1,
-            run.chain,
-            prior.root,
-            Some(prior),
+            &run.st,
+            run.boundary.as_ref(),
+            Some(&state.weights.values),
             &[],
             false,
             &mut cert,
         )?;
-        let mut claims = run.claims.clone();
-        claims.extend(next.weight);
         let mut steps = run.steps.clone();
         steps.push(cert);
+        let context = head_context(next.state.chain);
+        let pending: Vec<_> = next.state.pending.iter().map(Eval::claim).collect();
         Ok(Checkpoint {
-            tokens: run.tokens.iter().map(|&i| i as u64).collect(),
-            all: false,
+            head: Head {
+                tokens: run.tokens.iter().map(|&i| i as u64).collect(),
+                all: false,
+                logits: vec![],
+                boundary_open: Some(open_committed(
+                    next.boundary.as_ref().unwrap(),
+                    &pending,
+                    context,
+                )),
+                settlement: open_committed(
+                    &state.weights,
+                    &[next.state.weight.as_ref().unwrap().claim()],
+                    context,
+                ),
+                state: next.state,
+            },
+            first: 0,
             steps,
-            logits: vec![],
-            settlement: open_committed(&state.weights, &claims, next.chain),
         })
     }
     #[test]
@@ -2422,8 +3107,25 @@ mod tests {
             let bad = forged_rms(&w, &state, &run, gain)?;
             let err = verify(&state.manifest, &bad).unwrap_err();
             assert!(err.contains("batched cubic"), "{err}");
+            // The same forgery offered as an extension of the honest head.
+            let mut tail = bad.clone();
+            tail.steps.remove(0);
+            tail.first = 1;
+            let err = verify_extension(&state.manifest, run.checkpoint()?.head(), &tail);
+            assert!(err.unwrap_err().contains("batched cubic"));
         }
         Ok(())
+    }
+    // Upstream's own soundness accounting must not fall when one argument opens
+    // two commitments at one point instead of one commitment at many.
+    #[test]
+    fn two_commitment_openings_keep_the_configured_security_level() {
+        for bits in [9, 12, 13, 19, 21, 24] {
+            let cfg = params(1 << bits);
+            let single = cfg.security_level(1, 1200);
+            let batched = cfg.security_level(2, 1);
+            assert!(batched >= single && batched >= 100.0, "{bits}: {batched} < {single}");
+        }
     }
     #[test]
     fn sumcheck_and_whir_coordinates_agree() {
@@ -2465,8 +3167,8 @@ mod tests {
         let read = |name: &str| fs::read(dir.join(name)).map_err(|e| e.to_string());
         let manifest: ModelManifest =
             serde_json::from_slice(&read("manifest.json")?).map_err(|e| e.to_string())?;
-        let partial = Checkpoint::from_bytes(&read("partial-v1.bin")?)?;
-        let full = Checkpoint::from_bytes(&read("full-v1.bin")?)?;
+        let partial = Checkpoint::from_bytes(&read("partial.bin")?)?;
+        let full = Checkpoint::from_bytes(&read("full.bin")?)?;
         verify(&manifest, &partial)?;
         verify(&manifest, &full)?;
         let tok = Tokenizer::load_llama2c(
@@ -2487,11 +3189,20 @@ mod tests {
         assert_eq!(partial.steps(), 2);
         assert_eq!(full.steps(), 7);
         assert_eq!(encode(&partial.steps), encode(&full.steps[..2].to_vec()));
+        verify_extension(&manifest, partial.head(), &{
+            let mut tail = full.clone();
+            tail.steps.drain(..2);
+            tail.first = 2;
+            tail
+        })?;
         let mut tampered = full.clone();
-        tampered.logits[0] += 1;
+        tampered.head.logits[0] += 1;
         assert!(verify(&manifest, &tampered).is_err());
         let mut tampered = full.clone();
         tampered.steps[1].boundary[3] ^= 1;
+        assert!(verify(&manifest, &tampered).is_err());
+        let mut tampered = full.clone();
+        tampered.head.state.weight.as_mut().unwrap().value += F::ONE;
         assert!(verify(&manifest, &tampered).is_err());
         let mut other = manifest.clone();
         other.root = hex::encode(partial.boundary());
@@ -2501,7 +3212,7 @@ mod tests {
             "reference top_id={top} piece={:?} raw_logit={} logits_digest={}",
             tok.vocab[top],
             full.logits()[top],
-            blake3::hash(&encode(&full.logits))
+            blake3::hash(&encode(&full.head.logits))
         );
         let state = WeightState::load(&dir.join("w.bin"))?;
         let mut run = StepAccumulator::new(&model, &state, &tokens, false)?;
