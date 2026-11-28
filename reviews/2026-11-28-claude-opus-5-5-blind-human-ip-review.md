@@ -6,10 +6,6 @@
 
 ---
 
-I've saved the review as `review.md` in this directory, and the full text is below. In short: I couldn't break soundness. But the protocol isn't succinct, and in all three tabulated cases checking the pass costs at least as much as just recomputing it. I reran every cost and soundness number in the source tables with my own script and they all match, so the conclusions use the document's own figures.
-
----
-
 # Adversarial review: the paper interactive proof of a decimal forward pass
 
 Scope: `HUMAN_VERIFIER.md`, `human_ip.rs`, `human_verifier.rs` and `stories260k_verifier_booklet.md`, read against Find 6 and the Lacki primary source. I recomputed every number in the cost and soundness tables with an independent script. They all reproduce, so the review takes the document's own numbers as correct and asks what they imply.
