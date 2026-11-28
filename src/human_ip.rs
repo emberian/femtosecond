@@ -642,6 +642,32 @@ impl Book {
     }
 }
 
+// These public integers are also printed in the verifier booklet. Neither replay
+// nor the paper procedure needs floating-point exponentials.
+const POSTCARD: ExpPostcard = ExpPostcard {
+    t_hi: [
+        10000, 9048, 8187, 7408, 6703, 6065, 5488, 4966, 4493, 4066, 3679, 3329, 3012, 2725, 2466,
+        2231, 2019, 1827, 1653, 1496, 1353, 1225, 1108, 1003, 907, 821, 743, 672, 608, 550, 498,
+        450, 408, 369, 334, 302, 273, 247, 224, 202, 183, 166, 150, 136, 123, 111, 101, 91, 82, 74,
+        67, 61, 55, 50, 45, 41, 37, 33, 30, 27, 25, 22, 20, 18, 17, 15, 14, 12, 11, 10, 9, 8, 7, 7,
+        6, 6, 5, 5, 4, 4, 3, 3, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    ],
+    t_lo: [
+        10000, 9990, 9980, 9970, 9960, 9950, 9940, 9930, 9920, 9910, 9900, 9891, 9881, 9871, 9861,
+        9851, 9841, 9831, 9822, 9812, 9802, 9792, 9782, 9773, 9763, 9753, 9743, 9734, 9724, 9714,
+        9704, 9695, 9685, 9675, 9666, 9656, 9646, 9637, 9627, 9618, 9608, 9598, 9589, 9579, 9570,
+        9560, 9550, 9541, 9531, 9522, 9512, 9503, 9493, 9484, 9474, 9465, 9455, 9446, 9436, 9427,
+        9418, 9408, 9399, 9389, 9380, 9371, 9361, 9352, 9343, 9333, 9324, 9315, 9305, 9296, 9287,
+        9277, 9268, 9259, 9250, 9240, 9231, 9222, 9213, 9204, 9194, 9185, 9176, 9167, 9158, 9148,
+        9139, 9130, 9121, 9112, 9103, 9094, 9085, 9076, 9066, 9057,
+    ],
+};
+fn attention_scale(head_size: usize) -> i128 {
+    let h = head_size as u128;
+    let floor = crate::model::isqrt_u128(1_000_000 / h);
+    (floor + u128::from(h * (2 * floor + 1).pow(2) <= 4_000_000)) as i128
+}
+
 const MASS: u64 = 49_999;
 const DIGITS: usize = 6;
 const CAP: i64 = 500_000;
@@ -811,10 +837,9 @@ pub struct Packet {
 }
 const CHUNK: usize = 900_000;
 fn lookup_rows() -> Vec<[i64; 3]> {
-    let t = ExpPostcard::new();
+    let t = &POSTCARD;
     (0..3)
         .flat_map(|tag| {
-            let t = &t;
             (0..100).map(move |i| {
                 [
                     tag,
@@ -904,7 +929,7 @@ impl Packet {
         let c = t.cfg;
         let d = c.dim;
         let n = t.prompt_tokens.len();
-        let pc = ExpPostcard::new();
+        let pc = &POSTCARD;
         let mut queries = Vec::new();
         let mut layers = Vec::new();
         for (l, v) in t.layers.iter().enumerate() {
@@ -916,7 +941,7 @@ impl Packet {
                     let mut exp = Vec::new();
                     for i in 0..r.scores.len() {
                         let e = expcell(
-                            &pc,
+                            pc,
                             r.clipped[i],
                             r.exp_u[i],
                             r.exp_v[i],
@@ -950,7 +975,7 @@ impl Packet {
             for r in &v.swiglu_tiles {
                 for i in 0..r.gated_vals.len() {
                     let exp = expcell(
-                        &pc,
+                        pc,
                         r.clipped[i],
                         r.exp_u[i],
                         r.exp_v[i],
@@ -1179,6 +1204,7 @@ impl<C: Paper> Ritual<'_, C> {
     ) -> Check<Vec<i64>> {
         let c = self.book.cfg;
         let h = c.head_size();
+        let kappa = attention_scale(h);
         let mut out = vec![0; t * c.dim];
         arr(&l.heads, c.n_heads, "heads")?;
         for (head, p) in l.heads.iter().enumerate() {
@@ -1223,12 +1249,7 @@ impl<C: Paper> Ritual<'_, C> {
                     let dot = (0..h)
                         .map(|b| p.q[i * h + b] as i128 * p.k[j * h + b] as i128)
                         .sum::<i128>();
-                    div_cert(
-                        dot * c.attn_scale_kappa() as i128,
-                        1_000_000,
-                        row.score[j],
-                        row.sr[j],
-                    )?;
+                    div_cert(dot * kappa, 1_000_000, row.score[j], row.sr[j])?;
                     self.exponential(max - row.score[j], &row.exp[j])?
                 }
                 equal(
@@ -1310,11 +1331,11 @@ fn norms(c: ModelConfig, x: &[i64], g: &[i64], ns: &[Norm]) -> Check<Vec<i64>> {
         arr(&n.y, c.dim, "norm output")?;
         arr(&n.r, c.dim, "norm remainder")?;
         equal((0..=316227).contains(&n.g), "RMS gain range")?;
-        let mut m = c.rms_eps_int() as i128;
+        let mut m = 10 * c.dim as i128;
         for &v in xs {
             m += decimal_product(v as i128, v as i128)?
         }
-        let u = c.rms_numerator() as i128;
+        let u = c.dim as i128 * 1_000_000_000_000;
         let f = n.g as i128;
         let lo = decimal_product(decimal_product(f, f)?, m)?;
         let hi = decimal_product(decimal_product(f + 1, f + 1)?, m)?;
@@ -1572,6 +1593,16 @@ mod tests {
     }
     #[test]
     fn exact_field_and_dice_polynomials() {
+        let generator = ExpPostcard::new();
+        assert_eq!(generator.t_hi, POSTCARD.t_hi);
+        assert_eq!(generator.t_lo, POSTCARD.t_lo);
+        for h in (2..=32768).step_by(2) {
+            assert_eq!(
+                attention_scale(h),
+                (1000.0 / (h as f64).sqrt()).round() as i128
+            )
+        }
+
         for v in -CAP..=CAP {
             let ds = signed_digits(v);
             assert!(ds.iter().all(|d| d.abs() <= 5));
