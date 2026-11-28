@@ -8,6 +8,11 @@ use std::ops::{Add, Mul, Neg, Sub};
 
 pub const P: i64 = 999_983;
 type Check<T> = Result<T, String>;
+#[cfg(test)]
+thread_local! {
+    static PAPER_ADDS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+    static PAPER_MULS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+}
 
 /// Canonical coefficients in the basis 1,u,u² where u³=u+1.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -37,6 +42,8 @@ impl Display for E {
 impl Add for E {
     type Output = E;
     fn add(self, b: E) -> E {
+        #[cfg(test)]
+        PAPER_ADDS.with(|n| n.set(n.get() + 1));
         E(std::array::from_fn(|i| {
             let v = self.0[i] + b.0[i];
             if v >= P as u32 {
@@ -50,6 +57,8 @@ impl Add for E {
 impl Sub for E {
     type Output = E;
     fn sub(self, b: E) -> E {
+        #[cfg(test)]
+        PAPER_ADDS.with(|n| n.set(n.get() + 1));
         E(std::array::from_fn(|i| {
             let v = self.0[i] + P as u32 - b.0[i];
             if v >= P as u32 {
@@ -69,6 +78,8 @@ impl Neg for E {
 impl Mul for E {
     type Output = E;
     fn mul(self, r: E) -> E {
+        #[cfg(test)]
+        PAPER_MULS.with(|n| n.set(n.get() + 1));
         let [a, b, c] = self.0.map(u64::from);
         let [d, e, f] = r.0.map(u64::from);
         let s = b * f + c * e;
@@ -128,10 +139,12 @@ fn basis(r: &[E]) -> Vec<E> {
 }
 /// Read leaves in natural order. Only the recursive left siblings and point are live.
 fn stream(r: &[E], next: &mut impl FnMut() -> E) -> E {
+    try_stream(r, &mut || Ok::<E, std::convert::Infallible>(next())).unwrap()
+}
+fn try_stream<Error>(r: &[E], next: &mut impl FnMut() -> Result<E, Error>) -> Result<E, Error> {
     if let Some((&x, s)) = r.split_last() {
-        let a = stream(s, next);
-        let b = stream(s, next);
-        a.affine(b, x)
+        let left = try_stream(s, next)?;
+        Ok(left.affine(try_stream(s, next)?, x))
     } else {
         next()
     }
@@ -165,14 +178,15 @@ fn sumcheck(
     c: &mut impl Paper,
     mut claim: E,
     dimensions: usize,
-    degree: usize,
+    quadratic_prefix: usize,
     columns: impl FnOnce() -> Vec<Vec<E>>,
     polynomial: impl Fn(&[E]) -> E,
 ) -> Check<(Vec<E>, E, Vec<E>)> {
     let mut cols = if c.proving() { columns() } else { Vec::new() };
     let mut r = Vec::new();
     let mut scratch = vec![E::ZERO; cols.len()];
-    for _ in 0..dimensions {
+    for bit in 0..dimensions {
+        let degree = if bit < quadratic_prefix { 2 } else { 3 };
         let mut a = vec![E::ZERO; degree + 1];
         if c.proving() {
             let mut y = vec![E::ZERO; degree + 1];
@@ -212,9 +226,15 @@ struct WeightClaim {
     v: E,
 }
 
-fn weight_fold(c: &mut impl Paper, book: &Book, claims: &[WeightClaim]) -> Check<()> {
+fn weight_fold(
+    c: &mut impl Paper,
+    book: &Book,
+    claims: &[WeightClaim],
+    spans: &[usize],
+    printed: Option<&mut dyn std::io::BufRead>,
+) -> Check<()> {
     let gamma = coin(c, "weight batch")?;
-    let n = book.slots.len();
+    let n = book.padded();
     let mut target = E::ZERO;
     let mut power = E::ONE;
     for q in claims {
@@ -225,7 +245,7 @@ fn weight_fold(c: &mut impl Paper, book: &Book, claims: &[WeightClaim]) -> Check
         c,
         target,
         book.layout.width,
-        2,
+        book.layout.width,
         || {
             let mut kernel = vec![E::ZERO; n];
             let mut power = E::ONE;
@@ -252,8 +272,7 @@ fn weight_fold(c: &mut impl Paper, book: &Book, claims: &[WeightClaim]) -> Check
         .rev()
         .fold(E::ZERO, |s, q| s * gamma + eq(&q.z, &r));
     // This is the verifier's only book pass. Prover and verifier can have separate copies.
-    let mut it = book.slots.iter();
-    let w = stream(&r, &mut || E::int(*it.next().unwrap()));
+    let w = book.evaluate(&r, spans, printed)?;
     if message(c, "terminal W and kernel", &[w, k])? != [w, k] || w * k != final_sum {
         return Err("printed weight book endpoint".into());
     }
@@ -306,7 +325,7 @@ fn fraction_tree(c: &mut impl Paper, leaves: &[Fraction]) -> Check<()> {
             c,
             pr + a * dr,
             depth,
-            3,
+            0,
             || {
                 let mut cols = vec![vec![]; 4];
                 for pair in levels[h - depth - 1].chunks_exact(2) {
@@ -353,6 +372,16 @@ struct Slice {
     cols: usize,
 }
 impl Slice {
+    fn heading(self) -> String {
+        format!(
+            "Tensor at {}, {} rows x {} columns, stride {}",
+            self.offset,
+            self.rows,
+            self.cols,
+            1 << log(self.cols)
+        )
+    }
+
     fn width(self) -> usize {
         log(self.cols) + log(self.rows)
     }
@@ -377,8 +406,89 @@ pub struct Book {
     pub cfg: ModelConfig,
 }
 impl Book {
-    pub fn new(w: &QuantizedWeights) -> Check<Self> {
-        let c = w.cfg;
+    fn evaluate(
+        &self,
+        r: &[E],
+        spans: &[usize],
+        printed: Option<&mut dyn std::io::BufRead>,
+    ) -> Check<E> {
+        let mut parts = self
+            .layout
+            .parts
+            .iter()
+            .copied()
+            .zip(spans.iter().copied())
+            .collect::<Vec<_>>();
+        parts.sort_by_key(|(s, _)| s.offset);
+        let mut part = 0;
+        let mut index = 0;
+        let mut mass = 0u64;
+
+        let mut reader = printed;
+        let mut row = Vec::new();
+        let mut line = String::new();
+
+        let w = try_stream(r, &mut || {
+            if part + 1 < parts.len() && parts[part + 1].0.offset == index {
+                part += 1
+            }
+            let (s, span) = parts[part];
+            let local = index - s.offset;
+            let stride = s.cols.next_power_of_two();
+            let col = local % stride;
+            let active = local / stride < s.rows && col < s.cols;
+            let x = if let Some(input) = reader.as_deref_mut() {
+                if active && col == 0 {
+                    if local == 0 {
+                        line.clear();
+                        input.read_line(&mut line).map_err(|e| e.to_string())?;
+                        equal(line.trim_end() == s.heading(), "printed tensor order")?
+                    }
+                    line.clear();
+                    input.read_line(&mut line).map_err(|e| e.to_string())?;
+                    row = line
+                        .split_whitespace()
+                        .map(|w| {
+                            w.parse::<i64>()
+                                .map_err(|_| "invalid printed weight".to_string())
+                        })
+                        .collect::<Check<_>>()?;
+                    arr(&row, s.cols, "printed row")?;
+                }
+                if active {
+                    row[col]
+                } else {
+                    0
+                }
+            } else {
+                self.slots[index]
+            };
+            index += 1;
+            if active {
+                equal(x.unsigned_abs() <= 9999, "printed weight range")?;
+                if span > 0 {
+                    if col % span == 0 {
+                        mass = 0
+                    }
+                    mass += x.unsigned_abs();
+                    equal(mass <= MASS, "block absolute sum")?
+                }
+            } else {
+                equal(x == 0, "nonzero book padding")?
+            }
+            Ok::<E, String>(E::int(x))
+        })?;
+        if let Some(input) = reader {
+            line.clear();
+            equal(
+                input.read_line(&mut line).map_err(|e| e.to_string())? == 0,
+                "extra printed book rows",
+            )?
+        }
+        Ok(w)
+    }
+
+    fn shape(c: ModelConfig) -> Check<Self> {
         if c.n_heads == 0
             || c.n_kv_heads == 0
             || c.dim == 0
@@ -391,6 +501,9 @@ impl Book {
             || c.hidden_dim > 32768
             || c.seq_len == 0
             || c.seq_len > 32768
+            || c.n_layers > 65535
+            || c.vocab_size > i32::MAX as usize
+            || c.n_kv_heads > c.n_heads
             || c.vocab_size == 0
         {
             return Err("unsupported model shape".into());
@@ -398,100 +511,125 @@ impl Book {
         let d = c.dim;
         let h = c.hidden_dim;
         let k = c.kv_dim();
-        let mut parts = vec![(c.vocab_size, d, &w.tok_emb[..])];
-        for l in 0..c.n_layers {
-            for (rows, cols, v) in [
-                (1, d, &w.rms_att),
-                (d, d, &w.wq),
-                (k, d, &w.wk),
-                (k, d, &w.wv),
-                (d, d, &w.wo),
-                (1, d, &w.rms_ffn),
-                (h, d, &w.w1),
-                (h, d, &w.w3),
-                (d, h, &w.w2),
-            ] {
-                parts.push((
-                    rows,
-                    cols,
-                    v.get(l * rows * cols..(l + 1) * rows * cols)
-                        .ok_or("weight tensor shape")?,
-                ))
-            }
-        }
-        parts.extend([
-            (1, d, &w.rms_final[..]),
-            (c.seq_len, c.head_size() / 2, &w.freq_real),
-            (c.seq_len, c.head_size() / 2, &w.freq_imag),
-        ]);
-        if let Some(ref cls) = w.wcls {
-            parts.push((c.vocab_size, d, cls))
-        }
-        if c.shared_weights != w.wcls.is_none() {
-            return Err("weight tying mismatch".into());
-        }
-        let mut order: Vec<_> = (0..parts.len()).collect();
-        order.sort_by_key(|&i| std::cmp::Reverse(log(parts[i].0) + log(parts[i].1)));
-        let mut slices = vec![
-            Slice {
-                offset: 0,
-                rows: 0,
-                cols: 0
-            };
-            parts.len()
+        let layer = [
+            (1, d),
+            (d, d),
+            (k, d),
+            (k, d),
+            (d, d),
+            (1, d),
+            (h, d),
+            (h, d),
+            (d, h),
         ];
-        let mut slots = Vec::new();
-        let mut active = 0;
-        for i in order {
-            let (rows, cols, v) = parts[i];
-            if v.len() != rows * cols || v.iter().any(|x| x.unsigned_abs() > 9999) {
-                return Err("printed weight outside signed four-digit format".into());
-            }
-            let s = Slice {
-                offset: slots.len(),
+        let mut dims = vec![(c.vocab_size, d)];
+        for _ in 0..c.n_layers {
+            dims.extend(layer)
+        }
+        dims.extend([
+            (1, d),
+            (c.seq_len, c.head_size() / 2),
+            (c.seq_len, c.head_size() / 2),
+        ]);
+        if !c.shared_weights {
+            dims.push((c.vocab_size, d))
+        }
+        let mut parts: Vec<_> = dims
+            .iter()
+            .map(|&(rows, cols)| Slice {
                 rows,
                 cols,
-            };
-            slices[i] = s;
-            slots.resize(slots.len() + (1 << s.width()), 0);
-            for (j, row) in v.chunks_exact(cols).enumerate() {
-                let off = s.offset + (j << log(cols));
-                slots[off..off + cols].copy_from_slice(row)
-            }
-            active += v.len()
+                offset: 0,
+            })
+            .collect();
+        let mut order: Vec<_> = (0..parts.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(parts[i].width()));
+        let mut size = 0usize;
+        let mut active = 0usize;
+        for i in order {
+            let s = &mut parts[i];
+            s.offset = size;
+            size = size
+                .checked_add(
+                    1usize
+                        .checked_shl(s.width() as u32)
+                        .ok_or("book too wide")?,
+                )
+                .ok_or("book too wide")?;
+            active += s.rows * s.cols
         }
-        let width = log(slots.len());
-        slots.resize(1 << width, 0);
         Ok(Self {
             layout: Layout {
-                parts: slices,
-                width,
+                parts,
+                width: log(size),
             },
-            slots,
-            active,
+            slots: vec![],
             cfg: c,
+            active,
         })
+    }
+    pub fn new(w: &QuantizedWeights) -> Check<Self> {
+        let mut b = Self::shape(w.cfg)?;
+        equal(
+            w.cfg.shared_weights == w.wcls.is_none(),
+            "weight tying mismatch",
+        )?;
+        let mut data = vec![w.tok_emb.as_slice()];
+        let axes = [
+            &w.rms_att, &w.wq, &w.wk, &w.wv, &w.wo, &w.rms_ffn, &w.w1, &w.w3, &w.w2,
+        ];
+        for l in 0..w.cfg.n_layers {
+            for (j, v) in axes.iter().enumerate() {
+                let s = b.layout.parts[1 + 9 * l + j];
+                let len = s.rows * s.cols;
+                arr(v, len * w.cfg.n_layers, "weight tensor")?;
+                data.push(&v[l * len..(l + 1) * len])
+            }
+        }
+        data.extend([w.rms_final.as_slice(), &w.freq_real, &w.freq_imag]);
+        if let Some(cls) = &w.wcls {
+            data.push(cls.as_slice())
+        }
+        b.slots.resize(b.padded(), 0);
+        for (s, v) in b.layout.parts.iter().zip(data) {
+            arr(v, s.rows * s.cols, "printed tensor")?;
+            equal(
+                v.iter().all(|x| x.unsigned_abs() <= 9999),
+                "printed weight outside signed four-digit format",
+            )?;
+            for (j, row) in v.chunks_exact(s.cols).enumerate() {
+                let off = s.offset + (j << log(s.cols));
+                b.slots[off..off + s.cols].copy_from_slice(row)
+            }
+        }
+        Ok(b)
     }
     fn at(&self, id: usize, row: usize, col: usize) -> i64 {
         let s = self.layout.parts[id];
         self.slots[s.offset + (row << log(s.cols)) + col]
     }
     pub fn padded(&self) -> usize {
-        self.slots.len()
+        1 << self.layout.width
     }
     /// Print real rows in stream order. Gaps and trailing dyadic padding are implicit zeros.
     pub fn print(&self, out: &mut impl std::io::Write) -> std::io::Result<()> {
+        let c = self.cfg;
+        writeln!(
+            out,
+            "PAPER-WEIGHTS-1 {} {} {} {} {} {} {} {}",
+            c.dim,
+            c.hidden_dim,
+            c.n_layers,
+            c.n_heads,
+            c.n_kv_heads,
+            c.vocab_size,
+            c.seq_len,
+            usize::from(c.shared_weights)
+        )?;
         let mut parts = self.layout.parts.clone();
         parts.sort_by_key(|s| s.offset);
         for s in parts {
-            writeln!(
-                out,
-                "Tensor at {}, {} rows x {} columns, stride {}",
-                s.offset,
-                s.rows,
-                s.cols,
-                1 << log(s.cols)
-            )?;
+            writeln!(out, "{}", s.heading())?;
             for j in 0..s.rows {
                 let start = s.offset + (j << log(s.cols));
                 for x in &self.slots[start..start + s.cols] {
@@ -504,8 +642,8 @@ impl Book {
     }
 }
 
-const BLOCK: usize = 16;
-const BITS: usize = 19;
+const MASS: u64 = 49_999;
+const DIGITS: usize = 6;
 const CAP: i64 = 500_000;
 fn bounded(x: i64) -> Check<i64> {
     if x.unsigned_abs() <= CAP as u64 {
@@ -514,8 +652,17 @@ fn bounded(x: i64) -> Check<i64> {
         Err("activation format".into())
     }
 }
-fn bit(x: i64, b: usize) -> i64 {
-    (((x.unsigned_abs() >> b) & 1) as i64) * x.signum()
+/// Expand the magnitude with remainders -4..5, then restore the sign.
+fn signed_digits(x: i64) -> [i64; DIGITS] {
+    let mut n = x.unsigned_abs() as i64;
+    std::array::from_fn(|_| {
+        let mut d = n % 10;
+        if d > 5 {
+            d -= 10
+        }
+        n = (n - d) / 10;
+        d * x.signum()
+    })
 }
 fn arr<'a, T>(xs: &'a [T], n: usize, label: &str) -> Check<&'a [T]> {
     if xs.len() == n {
@@ -591,6 +738,7 @@ fn div_cert(z: i128, d: i64, y: i64, r: i64) -> Check<()> {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Dense {
+    block_log: usize,
     partials: Vec<i32>,
     out: Vec<i64>,
     rem: Vec<i64>,
@@ -704,18 +852,36 @@ fn normrow(n: &crate::worksheet::RmsNormResponse) -> Norm {
 }
 fn make_dense(book: &Book, id: usize, x: &[i64], out: &[i64], rem: &[i64]) -> Check<Dense> {
     let s = book.layout.parts[id];
+    let mut block_log = log(s.cols);
+    loop {
+        let span = 1 << block_log;
+        let fits = (0..s.rows).all(|o| {
+            (0..s.cols).step_by(span).all(|start| {
+                (start..(start + span).min(s.cols))
+                    .map(|j| book.at(id, o, j).unsigned_abs())
+                    .sum::<u64>()
+                    <= MASS
+            })
+        });
+        if fits {
+            break;
+        }
+        block_log -= 1
+    }
+    let span = 1 << block_log;
     let mut partials = Vec::new();
     for row in x.chunks_exact(s.cols) {
+        let digits = row
+            .iter()
+            .map(|&v| bounded(v).map(signed_digits))
+            .collect::<Check<Vec<_>>>()?;
         for o in 0..s.rows {
-            for (bk, xs) in row.chunks(BLOCK).enumerate() {
-                let mut p = [0i32; BITS];
-                for (j, &v) in xs.iter().enumerate() {
-                    bounded(v)?;
-                    let w = book.at(id, o, bk * BLOCK + j) * v.signum();
-                    let mut mask = v.unsigned_abs();
-                    while mask != 0 {
-                        p[mask.trailing_zeros() as usize] += w as i32;
-                        mask &= mask - 1
+            for (bk, group) in digits.chunks(span).enumerate() {
+                let mut p = [0i32; DIGITS];
+                for (j, ds) in group.iter().enumerate() {
+                    let w = book.at(id, o, bk * span + j) as i32;
+                    for (v, &d) in p.iter_mut().zip(ds) {
+                        *v += w * d as i32
                     }
                 }
                 partials.extend(p)
@@ -723,6 +889,7 @@ fn make_dense(book: &Book, id: usize, x: &[i64], out: &[i64], rem: &[i64]) -> Ch
         }
     }
     Ok(Dense {
+        block_log,
         partials,
         out: out.to_vec(),
         rem: rem.to_vec(),
@@ -864,6 +1031,7 @@ struct Ritual<'a, C> {
     c: &'a mut C,
     claims: Vec<WeightClaim>,
     queries: Vec<[i64; 3]>,
+    spans: Vec<usize>,
 }
 impl<C: Paper> Ritual<'_, C> {
     fn copied(&mut self, id: usize, row: usize, x: &[i64]) -> Check<()> {
@@ -885,20 +1053,23 @@ impl<C: Paper> Ritual<'_, C> {
     fn dense(&mut self, id: usize, x: &[i64], p: &Dense, raw: bool) -> Check<()> {
         let s = self.book.layout.parts[id];
         let t = x.len() / s.cols;
-        let blocks = s.cols.div_ceil(BLOCK);
+        equal(p.block_log <= log(s.cols), "block geometry")?;
+        let span = 1 << p.block_log;
+        self.spans[id] = self.spans[id].max(span);
+        let blocks = s.cols.div_ceil(span);
         arr(&p.out, t * s.rows, "projection")?;
         arr(
             &p.rem,
             if raw { 0 } else { p.out.len() },
             "projection remainder",
         )?;
-        arr(&p.partials, p.out.len() * blocks * BITS, "partial digits")?;
+        arr(&p.partials, p.out.len() * blocks * DIGITS, "partial digits")?;
         equal(
             x.iter().all(|v| v.unsigned_abs() <= CAP as u64),
             "input activation range",
         )?;
-        let lp = log(BITS);
-        let rb = point(self.c, "activation bit", lp)?;
+        let lp = log(DIGITS);
+        let rb = point(self.c, "decimal place", lp)?;
         let eb = basis(&rb);
         let rt = point(self.c, "token", log(t))?;
         let et = basis(&rt);
@@ -907,17 +1078,17 @@ impl<C: Paper> Ritual<'_, C> {
         let rg = point(self.c, "block", log(blocks))?;
         let eg = basis(&rg);
         let mut target = E::ZERO;
-        for (i, ps) in p.partials.chunks_exact(blocks * BITS).enumerate() {
+        for (i, ps) in p.partials.chunks_exact(blocks * DIGITS).enumerate() {
             let mut block_sum = E::ZERO;
             let mut z = 0i64;
-            for (g, bits) in ps.chunks_exact(BITS).enumerate() {
+            for (g, bits) in ps.chunks_exact(DIGITS).enumerate() {
                 let mut v = E::ZERO;
                 for (b, &part) in bits.iter().enumerate() {
                     equal(
-                        part.unsigned_abs() <= 159984,
+                        u64::from(part.unsigned_abs()) <= 5 * MASS,
                         "signed partial outside carry bound",
                     )?;
-                    z += i64::from(part) << b;
+                    z += i64::from(part) * 10i64.pow(b as u32);
                     v = v + eb[b] * E::int(part as i64);
                 }
                 block_sum = block_sum + eg[g] * v
@@ -931,13 +1102,13 @@ impl<C: Paper> Ritual<'_, C> {
             }
         }
         let m = 1 << log(s.cols);
-        let inner = log(s.cols).min(4);
+        let inner = p.block_log;
         let mut xx = vec![E::ZERO; m];
         for (i, row) in x.chunks_exact(s.cols).enumerate() {
             for (j, &v) in row.iter().enumerate() {
                 let mut a = E::ZERO;
-                for b in 0..BITS {
-                    a = a + eb[b] * E::int(bit(v, b))
+                for (&w, digit) in eb.iter().zip(signed_digits(v)) {
+                    a = a + w * E::int(digit)
                 }
                 xx[j] = xx[j] + et[i] * a
             }
@@ -947,7 +1118,7 @@ impl<C: Paper> Ritual<'_, C> {
             self.c,
             target,
             log(s.cols),
-            3,
+            inner,
             || {
                 let mut ww = vec![E::ZERO; m];
                 for o in 0..s.rows {
@@ -1117,7 +1288,7 @@ impl<C: Paper> Ritual<'_, C> {
                 })
                 .collect();
             leaves.extend(rows.iter().zip(ms).map(|(&v, &m)| Fraction {
-                p: -E::int(m as i64),
+                p: E::int(-i64::from(m)),
                 d: beta + key(v),
             }));
             leaves.resize(
@@ -1177,12 +1348,56 @@ pub fn run_batch(
     batch: &[(&[usize], &[i64], &Packet)],
     c: &mut impl Paper,
 ) -> Check<()> {
+    run_with_book(book, batch, c, None)
+}
+
+/// Replay with the printed model as the only weight source. Only the shape header is
+/// consumed before the final weight challenge. Numerical rows are read at that challenge.
+pub fn replay_printed(
+    input: &mut dyn std::io::BufRead,
+    tokens: &[usize],
+    logits: &[i64],
+    packet: &Packet,
+    c: &mut impl Paper,
+) -> Check<()> {
+    equal(!c.proving(), "printed verifier requires received messages")?;
+    let mut line = String::new();
+    input.read_line(&mut line).map_err(|e| e.to_string())?;
+    let header = line
+        .strip_prefix("PAPER-WEIGHTS-1 ")
+        .ok_or("printed book version")?;
+    let nums: Vec<usize> = header
+        .split_whitespace()
+        .map(|x| x.parse().map_err(|_| "invalid printed header".to_string()))
+        .collect::<Check<_>>()?;
+    let [dim, hidden_dim, n_layers, n_heads, n_kv_heads, vocab_size, seq_len, tied] =
+        nums.try_into().map_err(|_| "printed shape")?;
+    equal(tied <= 1, "printed tying flag")?;
+    let book = Book::shape(ModelConfig {
+        dim,
+        hidden_dim,
+        n_layers,
+        n_heads,
+        n_kv_heads,
+        vocab_size,
+        seq_len,
+        shared_weights: tied == 1,
+    })?;
+    run_with_book(&book, &[(tokens, logits, packet)], c, Some(input))
+}
+fn run_with_book(
+    book: &Book,
+    batch: &[(&[usize], &[i64], &Packet)],
+    c: &mut impl Paper,
+    printed: Option<&mut dyn std::io::BufRead>,
+) -> Check<()> {
     equal(!batch.is_empty(), "empty batch")?;
     let mut r = Ritual {
         book,
         c,
         claims: vec![],
         queries: vec![],
+        spans: vec![0; book.layout.parts.len()],
     };
     for &(tokens, logits, p) in batch {
         let cfg = book.cfg;
@@ -1260,7 +1475,7 @@ pub fn run_batch(
         r.lookups(&p.counts)?;
         r.queries.clear();
     }
-    weight_fold(r.c, book, &r.claims)
+    weight_fold(r.c, book, &r.claims, &r.spans, printed)
 }
 
 #[cfg(test)]
@@ -1357,6 +1572,11 @@ mod tests {
     }
     #[test]
     fn exact_field_and_dice_polynomials() {
+        for v in -CAP..=CAP {
+            let ds = signed_digits(v);
+            assert!(ds.iter().all(|d| d.abs() <= 5));
+            assert_eq!(ds.into_iter().rev().fold(0, |a, d| 10 * a + d), v)
+        }
         assert!((2..=1000).all(|d| P % d != 0));
         assert!((0..P).all(|x| (x * x % P * x - x - 1).rem_euclid(P) != 0));
         for k in [2, 3] {
@@ -1381,10 +1601,74 @@ mod tests {
             rows: c.rows.clone().into_iter(),
             rolls: c.rolls.clone().into_iter(),
         };
+        PAPER_ADDS.with(|n| n.set(0));
+        PAPER_MULS.with(|n| n.set(0));
         run(&b, &[1, 2], &y, &p, &mut replay).unwrap();
+        // Substitute the test header in the four rows of the verifier cost theorem.
+        assert_eq!(PAPER_MULS.with(|n| n.get()), 2982);
+        assert_eq!(PAPER_ADDS.with(|n| n.get()), 4959);
+        let mut printed = Vec::new();
+        b.print(&mut printed).unwrap();
+        let from_tape = || Read {
+            rows: c.rows.clone().into_iter(),
+            rolls: c.rolls.clone().into_iter(),
+        };
+        replay_printed(&mut printed.as_slice(), &[1, 2], &y, &p, &mut from_tape()).unwrap();
+        printed.extend_from_slice(b" 1\n");
+        assert!(
+            replay_printed(&mut printed.as_slice(), &[1, 2], &y, &p, &mut from_tape()).is_err()
+        );
         let off = b.layout.parts[2].offset;
         b.slots[off] += 1;
         assert!(run(&b, &[1, 2], &y, &p, &mut Read::from(c)).is_err());
+    }
+    #[test]
+    fn shared_batch_has_one_terminal_and_book_mass_is_enforced() {
+        struct Count<'a> {
+            coins: &'a mut Coins,
+            terminals: usize,
+        }
+        impl Paper for Count<'_> {
+            fn proving(&self) -> bool {
+                true
+            }
+            fn roll(&mut self, k: &str) -> Check<E> {
+                self.coins.roll(k)
+            }
+            fn row(&mut self, k: &str, v: &[E]) -> Check<Vec<E>> {
+                if k == "terminal W and kernel" {
+                    self.terminals += 1
+                }
+                self.coins.row(k, v)
+            }
+        }
+        let (mut b, y, p) = sample();
+        let mut coins = Coins::default();
+        let mut channel = Count {
+            coins: &mut coins,
+            terminals: 0,
+        };
+        let statement = (&[1, 2][..], &y[..], &p);
+        run_batch(&b, &[statement, statement], &mut channel).unwrap();
+        assert_eq!(channel.terminals, 1);
+        // Six valid four-digit weights in a single block exceed the certified mass.
+        // An empty claim list isolates the public book check from the arithmetic IP.
+        let fake = Slice {
+            offset: 0,
+            rows: 1,
+            cols: 8,
+        };
+        b.layout = Layout {
+            parts: vec![fake],
+            width: 3,
+        };
+        b.slots = vec![9999; 8];
+        assert!(weight_fold(&mut Coins::default(), &b, &[], &[8], None).is_err());
+        weight_fold(&mut Coins::default(), &b, &[], &[4], None).unwrap();
+        assert_eq!(
+            make_dense(&b, 0, &[1; 8], &[80], &[492]).unwrap().block_log,
+            2
+        );
     }
     #[test]
     fn forged_logit_gain_rope_argmax_carry_and_digits() {
@@ -1397,6 +1681,15 @@ mod tests {
         let mut bad = p.clone();
         bad.cls.out[0] += P;
         reject(&bad, &bad.cls.out);
+        // Make the exact raw reconstruction agree as well. Only the matrix IP
+        // distinguishes the forged digit columns from the true dot.
+        for (cell, increment) in bad.cls.partials[..6].iter_mut().zip([3, 8, 9, 9, 9, 9]) {
+            *cell += increment
+        }
+        assert_eq!(
+            run(&b, &[1, 2], &bad.cls.out, &bad, &mut Coins::default()),
+            Err("sumcheck endpoint sum".into())
+        );
         let mut bad = p.clone();
         bad.layers[0].a[0].g += 1;
         reject(&bad, &y);
@@ -1407,7 +1700,7 @@ mod tests {
         bad.layers[0].heads[0].row[1].arg ^= 1;
         reject(&bad, &y);
         let mut bad = p.clone();
-        bad.layers[0].dense[0].partials[0] = 160000;
+        bad.layers[0].dense[0].partials[0] = 250000;
         reject(&bad, &y);
         let mut bad = p.clone();
         bad.layers[0].gates[0].exp.u = 100;

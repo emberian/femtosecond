@@ -1,6 +1,6 @@
 //! Print an interactive paper session, or independently replay the published messages.
 use clap::Parser;
-use femtosecond::human_ip::{run, Book, Packet, Paper, E, P};
+use femtosecond::human_ip::{replay_printed, run, Book, Packet, Paper, E, P};
 use femtosecond::model::Fp32Weights;
 use femtosecond::worksheet::{execute_forward_pass_by_worksheets_with_mode, OutputMode};
 use serde::{Deserialize, Serialize};
@@ -10,8 +10,15 @@ use std::path::PathBuf;
 #[derive(Parser)]
 struct Args {
     /// llama2.c checkpoint used to print the quantized model book.
-    #[arg(long)]
-    model: PathBuf,
+    #[arg(
+        long,
+        required_unless_present = "printed_book",
+        conflicts_with = "printed_book"
+    )]
+    model: Option<PathBuf>,
+    /// Use the printed model as a sequential source, with no checkpoint or worksheet replay.
+    #[arg(long, requires = "replay")]
+    printed_book: Option<PathBuf>,
     /// Public token IDs in order.
     #[arg(long, value_delimiter = ',', default_value = "1,42")]
     tokens: Vec<usize>,
@@ -38,6 +45,8 @@ struct Live {
     state: u64,
     rolls: u64,
     polys: u64,
+    groups: u64,
+    terminal: Option<[E; 2]>,
 }
 impl Live {
     fn group(&mut self) -> Result<u32, String> {
@@ -65,6 +74,9 @@ impl Paper for Live {
         true
     }
     fn row(&mut self, label: &str, v: &[E]) -> Result<Vec<E>, String> {
+        if label == "terminal W and kernel" {
+            self.terminal = Some([v[0], v[1]])
+        }
         if label == "polynomial" {
             self.polys += 1
         }
@@ -79,6 +91,7 @@ impl Paper for Live {
         for x in &mut xs {
             loop {
                 let n = self.group()?;
+                self.groups += 1;
                 groups.push(format!("{n:06}"));
                 if n < P as u32 {
                     *x = n;
@@ -124,10 +137,12 @@ impl Paper for Replay<'_> {
 }
 fn main() -> Result<(), String> {
     let a = Args::parse();
-    let w = Fp32Weights::load_llama2c_bin(&a.model)?.quantize_milli();
-    let book = Book::new(&w)?;
+    let model = || {
+        Fp32Weights::load_llama2c_bin(a.model.as_deref().ok_or("checkpoint required")?)
+            .map(|w| w.quantize_milli())
+    };
     if a.book {
-        return book
+        return Book::new(&model()?)?
             .print(&mut io::stdout().lock())
             .map_err(|e| e.to_string());
     }
@@ -161,13 +176,20 @@ fn main() -> Result<(), String> {
         let mut c = Replay {
             lines: msgs.lines(),
         };
-        run(&book, &a.tokens, &logits, &p, &mut c)?;
+        if let Some(path) = a.printed_book {
+            let f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+            replay_printed(&mut io::BufReader::new(f), &a.tokens, &logits, &p, &mut c)?;
+        } else {
+            run(&Book::new(&model()?)?, &a.tokens, &logits, &p, &mut c)?
+        }
         if c.lines.next().is_some() {
             return Err("extra protocol rows".into());
         }
         println!("ACCEPT recorded challenges, {} public logits", logits.len());
         return Ok(());
     }
+    let w = model()?;
+    let book = Book::new(&w)?;
     let t = execute_forward_pass_by_worksheets_with_mode(
         &w,
         &a.tokens,
@@ -179,6 +201,14 @@ fn main() -> Result<(), String> {
     println!("# Worked decimal forward-pass verification\n");
     println!("The book contains {} integers in {} dyadic slots. The prompt is {:?}. Output token {} has raw logit {}. The crowd used {} worksheets.\n",
         book.active,book.padded(),a.tokens,t.top1_per_pos[0],t.last_pos_logits[t.top1_per_pos[0]],t.total_worksheets);
+    let norm = &t.layers[0].attn_norm[0];
+    let m = norm.sum_sq_plus_eps;
+    let g = norm.inv_rms_g as u128;
+    println!("The first RMS row gives M={m} and G={g}. Its two bracket products are {} and {}, with {} between them. The first normalized cell is {} with Euclidean remainder {}.\n",
+        g*g*m,(g+1)*(g+1)*m,w.cfg.rms_numerator(),norm.y_row[0],norm.rem_row[0]);
+    let proof_row = t.layers[0].attn_heads[0].rows.last().unwrap();
+    println!("In the first head's final causal row, key {} supplies the maximum. Key zero has score {}, exponential {}, and probability {} with remainder {} at denominator {}.\n",
+        proof_row.argmax_idx,proof_row.scores[0],proof_row.exp_vals[0],proof_row.probs[0],proof_row.prob_rems[0],proof_row.exp_sum);
     println!("{} Each P row gives coefficients or openings in the cubic basis. Each V row lists six-digit groups in roll order. Polynomial coefficients start at the constant. The packet precedes every challenge.\n",
         if a.dice{"The operator entered the dice groups."}else{"These reproducible simulated dice are for arithmetic practice only."});
     println!(
@@ -207,11 +237,39 @@ fn main() -> Result<(), String> {
         state: 0x123456789abcdef,
         rolls: 0,
         polys: 0,
+        groups: 0,
+        terminal: None,
     };
     run(&book, &a.tokens, &t.last_pos_logits, &p, &mut c)?;
     println!(
         "```\n\nACCEPT. {} polynomial rounds and {} extension-field draws.",
         c.polys, c.rolls
     );
+    let [weight, kernel] = c.terminal.ok_or("missing terminal evaluation")?;
+    println!("The terminal equality is {weight} × {kernel} = {}. The session recorded {} individual d10 rolls.",weight*kernel,6*c.groups);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn physical_groups_and_message_order() {
+        let mut r = Replay {
+            lines: "V round 999983 000000 000123 999999 999982".lines(),
+        };
+        assert_eq!(r.roll("round").unwrap(), E::new([0, 123, 999982]).unwrap());
+        for line in [
+            "V round 0 1 2",
+            "V round 000001 000002",
+            "V round 000001 000002 000003 000004",
+            "P polynomial [[0,0,0]]",
+        ] {
+            assert!(Replay {
+                lines: line.lines()
+            }
+            .roll("round")
+            .is_err())
+        }
+    }
 }
