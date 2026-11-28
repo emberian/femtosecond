@@ -1,6 +1,8 @@
 # Primary-Source Checks on `sources/` and Supporting Literature
 
-Checked on 2026-11-27. Per `README.md` and `TERMINAL.md`, quoted posts in `sources/` are primary only for what was posted; commentary around them is opinion, and every outside claim is unchecked until verified against a primary source. This file records which primary documents were read in full, what matched `sources/47-claude-orions-arm.md`, what diverged, and what could not be checked from primary sources.
+Checked on 2026-11-27. Per `README.md` and `TERMINAL.md`, quoted posts in `sources/` are primary only for what was posted; commentary around them is opinion, and every outside claim is unchecked until verified against a primary source. This file records which primary documents were read in full, how full-text coverage was established, what matched `sources/47-claude-orions-arm.md`, what diverged, and what could not be checked from primary sources.
+
+*Coverage note*: The three Orion's Arm web articles were fetched raw and converted to plain text (5.8 KB–9.4 KB each) and read from line 1 to EOF. The PDF papers in `~/paperbin/` were read via their `pdftotext` `.txt` extractions across sequential line/byte-offset slices from line 1 to EOF (accounting for the 800-line / 46,080-byte per-read window), except Roegel (2017) where pp. 1–19 (all prose and bibliography) were read to EOF of the introductory text and the ~530 reconstructed numerical table pages were not read line by line.
 
 ---
 

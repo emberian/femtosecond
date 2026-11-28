@@ -2,9 +2,18 @@
 //! decimal fixed-point reference execution, FP32 reference execution, and
 //! power-of-two-aligned multilinear arena packing for `com(W)` and `com(tau)`.
 
-use crate::field::Fp;
+use ark_ff::PrimeField;
 use std::fs;
 use std::path::Path;
+
+#[inline]
+pub fn i64_to_field<F: PrimeField>(v: i64) -> F {
+    if v >= 0 {
+        F::from(v as u64)
+    } else {
+        -F::from(v.unsigned_abs())
+    }
+}
 
 pub const SCALE: i64 = 1000;
 pub const SCALE_SQ: i64 = 1_000_000;
@@ -557,8 +566,9 @@ impl ArenaSlice {
     }
 
     /// Lift a `log2_len`-variate evaluation point on this sub-slice to a `total_log2`-variate
-    /// evaluation point on the enclosing arena polynomial.
-    pub fn lift_point(&self, local_point: &[Fp]) -> Vec<Fp> {
+    /// evaluation point on the enclosing arena polynomial (LSB-first index bits, matching
+    /// `provekit-whir`'s `MultilinearExtension` convention).
+    pub fn lift_point<F: PrimeField>(&self, local_point: &[F]) -> Vec<F> {
         assert_eq!(local_point.len(), self.log2_len as usize);
         let mut full = Vec::with_capacity(self.total_log2 as usize);
         full.extend_from_slice(local_point);
@@ -566,24 +576,24 @@ impl ArenaSlice {
         let high_bits = self.total_log2 - self.log2_len;
         for b in 0..high_bits {
             let bit = (slot >> b) & 1;
-            full.push(if bit == 1 { Fp::ONE } else { Fp::ZERO });
+            full.push(if bit == 1 { F::ONE } else { F::ZERO });
         }
         full
     }
 }
 
-/// Builder that packs variable-size power-of-two tensors into a single aligned `Vec<Fp>`.
-pub struct PowerOfTwoArena {
-    pending: Vec<(usize, u32, Vec<Fp>)>,
+/// Builder that packs variable-size power-of-two tensors into a single aligned `Vec<F>`.
+pub struct PowerOfTwoArena<F: PrimeField> {
+    pending: Vec<(usize, u32, Vec<F>)>,
 }
 
-impl Default for PowerOfTwoArena {
+impl<F: PrimeField> Default for PowerOfTwoArena<F> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl PowerOfTwoArena {
+impl<F: PrimeField> PowerOfTwoArena<F> {
     pub fn new() -> Self {
         Self {
             pending: Vec::new(),
@@ -591,7 +601,7 @@ impl PowerOfTwoArena {
     }
 
     /// Register a power-of-two tensor (`vals.len() == 2^k`) and receive its reservation index.
-    pub fn push(&mut self, vals: Vec<Fp>) -> usize {
+    pub fn push(&mut self, vals: Vec<F>) -> usize {
         assert!(vals.len().is_power_of_two() && !vals.is_empty());
         let k = vals.len().trailing_zeros();
         let id = self.pending.len();
@@ -601,7 +611,7 @@ impl PowerOfTwoArena {
 
     /// Finalize into `(arena_evals, slices_by_id)` sorted largest-first so zero alignment
     /// holes occur between slices.
-    pub fn finalize(mut self) -> (Vec<Fp>, Vec<ArenaSlice>) {
+    pub fn finalize(mut self) -> (Vec<F>, Vec<ArenaSlice>) {
         assert!(!self.pending.is_empty());
         // Sort descending by log2_len, preserving id order on ties.
         self.pending.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -630,21 +640,25 @@ impl PowerOfTwoArena {
                 total_log2,
             };
         }
-        buf.resize(cap, Fp::ZERO);
+        buf.resize(cap, F::ZERO);
         (buf, slices)
     }
 }
 
 /// Pad a row-major `rows x cols` integer matrix (`i64`) into a `(rows_pad x cols_pad)`
-/// `Vec<Fp>` where `rows_pad = rows.next_power_of_two()` and `cols_pad = cols.next_power_of_two()`.
-pub fn pad_matrix_i64_to_fp(mat: &[i64], rows: usize, cols: usize) -> (Vec<Fp>, usize, usize) {
+/// `Vec<F>` where `rows_pad = rows.next_power_of_two()` and `cols_pad = cols.next_power_of_two()`.
+pub fn pad_matrix_i64_to_field<F: PrimeField>(
+    mat: &[i64],
+    rows: usize,
+    cols: usize,
+) -> (Vec<F>, usize, usize) {
     assert_eq!(mat.len(), rows * cols);
     let rp = rows.next_power_of_two().max(1);
     let cp = cols.next_power_of_two().max(1);
-    let mut out = vec![Fp::ZERO; rp * cp];
+    let mut out = vec![F::ZERO; rp * cp];
     for i in 0..rows {
         for j in 0..cols {
-            out[i * cp + j] = Fp::from_i64(mat[i * cols + j]);
+            out[i * cp + j] = i64_to_field(mat[i * cols + j]);
         }
     }
     (out, rp, cp)
@@ -653,28 +667,29 @@ pub fn pad_matrix_i64_to_fp(mat: &[i64], rows: usize, cols: usize) -> (Vec<Fp>, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::field::eval_mle;
+    use crate::sumcheck::eval_mle;
+    use whir::algebra::fields::Field128;
 
     #[test]
     fn arena_slice_lifting_exact() {
-        let mut arena = PowerOfTwoArena::new();
-        let a: Vec<Fp> = (0..4).map(|i| Fp::from_i64(i * 11 + 3)).collect();
-        let b: Vec<Fp> = (0..16).map(|i| Fp::from_i64(-i * 7 + 50)).collect();
-        let c: Vec<Fp> = (0..8).map(|i| Fp::from_i64(i * i + 1)).collect();
+        let mut arena = PowerOfTwoArena::<Field128>::new();
+        let a: Vec<Field128> = (0..4).map(|i| i64_to_field(i * 11 + 3)).collect();
+        let b: Vec<Field128> = (0..16).map(|i| i64_to_field(-i * 7 + 50)).collect();
+        let c: Vec<Field128> = (0..8).map(|i| i64_to_field(i * i + 1)).collect();
 
         let id_a = arena.push(a.clone());
         let id_b = arena.push(b.clone());
         let id_c = arena.push(c.clone());
         let (buf, slices) = arena.finalize();
 
-        let pt_a = vec![Fp::from_u64(9), Fp::from_i64(-4)];
+        let pt_a = vec![Field128::from(9u64), i64_to_field(-4)];
         let pt_b = vec![
-            Fp::from_u64(3),
-            Fp::from_u64(5),
-            Fp::from_u64(7),
-            Fp::from_u64(11),
+            Field128::from(3u64),
+            Field128::from(5u64),
+            Field128::from(7u64),
+            Field128::from(11u64),
         ];
-        let pt_c = vec![Fp::from_i64(-2), Fp::from_u64(13), Fp::from_u64(19)];
+        let pt_c = vec![i64_to_field(-2), Field128::from(13u64), Field128::from(19u64)];
 
         assert_eq!(eval_mle(&buf, &slices[id_a].lift_point(&pt_a)), eval_mle(&a, &pt_a));
         assert_eq!(eval_mle(&buf, &slices[id_b].lift_point(&pt_b)), eval_mle(&b, &pt_b));

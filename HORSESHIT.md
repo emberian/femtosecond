@@ -4,18 +4,15 @@ An honest audit of where `femtosecond` stands right now, what parts of our own p
 
 ---
 
-## 1. Hand-Rolled Zero-Dependency Cryptography (`src/sha256.rs`, `src/field.rs`, `src/pcs.rs`)
+## 1. ~~Hand-Rolled Zero-Dependency Cryptography~~ (Deleted)
 
-Right now `Cargo.toml` has `[dependencies]` completely empty, and the repository carries ~1,800 lines of custom FIPS 180-4 SHA-256 bit-twiddling, a custom 126-bit prime field, a custom Fiat–Shamir transcript, and a bespoke single-threaded BaseFold implementation.
+`src/sha256.rs`, `src/field.rs`, and `src/pcs.rs` have now been deleted and replaced in `Cargo.toml` by upstream [`provekit-whir`](https://crates.io/crates/provekit-whir), [`provekit-spongefish`](https://crates.io/crates/provekit-spongefish), and `ark-ff` / `ark-poly` / `ark-serialize` `0.6` (see [`BACKEND.md`](BACKEND.md) for the exact backend decision after auditing `zkml-research/docs/VERDICTS.md`).
 
-Why that is horseshit:
-- **Zero-dependency purism nobody asked for.** Portable bit-twiddled SHA-256 gives up an order of magnitude of hardware SHA-NI / ARMv8 crypto / SIMD `blake3` throughput on $2^{22}$–$2^{28}$-leaf Merkle trees, and single-threaded loops leave multi-core FFT and sumcheck speedups unused.
-- **Bespoke crypto grows silent edge-case bugs.** Our first draft of `src/pcs.rs` failed to check the Merkle root in the $d = 0$ constant-polynomial case and omitted `blowup_log2` / `num_queries` from the PCS transcript (caught in review and fixed in `53d01e8`, alongside canonical `Fp` enforcement and `i128` intake overflow checks).
-- **Mature community crates already solve this cleanly.** Specifically:
-  - [`provekit-whir`](https://github.com/worldfnd/whir) (`whir` 0.2, EUROCRYPT 2025 WHIR over `arkworks` 0.6) + [`provekit-spongefish`](https://github.com/arkworks-rs/spongefish): native multilinear Reed–Solomon proximity commitments with multi-claim linear-form batching, automatic Johnson/list-decoding soundness accounting, `BLAKE3` / `SHA3` hardware-accelerated Merkle trees, `rayon` parallelism, and a type-checked duplex-sponge Fiat–Shamir transcript.
-  - `ark-ff` / `ark-poly` / `ark-serialize` (`0.6`, with `asm` Montgomery arithmetic), `blake3`, `sha2`, `rayon`, `serde` + `serde_json`, and `clap`.
-
-**Fix:** Delete `src/sha256.rs`, `src/field.rs`, and `src/pcs.rs` in favor of `provekit-whir` + `provekit-spongefish` + `ark-ff 0.6`, keeping only the domain-specific Transformer arithmetic, worksheets, and Thaler matmul / `tlookup` sumcheck wiring on top.
+What was still deeper horseshit than NIH crates—caught in external review—was the **architectural frame** itself:
+- **Humans as witness-generators standing next to a machine zkLLM**: if the crowd only fills integer cells and a single machine prover runs a monolithic proof at the end of a 339-year campaign, no human ever touches the proof, and there is zero certificate of partial progress for 339 years. That motivates two structural upgrades now in flight:
+  1. **A cryptography-free, machine-free interactive proof with a human verifier (`HUMAN_VERIFIER.md`)**: one patient person with dice verifies the crowd's forward pass in $|W| + \operatorname{polylog}$ small-field operations via interactive sumcheck + LogUp-GKR over small primes combined by CRT—independent of sequence length and batch size, with zero computers or hashes.
+  2. **Live incremental claim folding (`ACCUMULATOR.md`)**: folding worksheet claims into a running `provekit-whir` linear-form accumulator as sheets arrive so a public certificate exists at every moment rather than only at the end.
+- **Per-sheet Freivalds collapses at $c = 1$ (`KV-cache` contradiction)**: Freivalds on an $r \times k \times c$ tile saves $rkc / (rk + kc + rc) < c$, so at single-token decoding ($c = 1$), `8×16×1` costs `128` multiplications to compute and `152` to check! Reconciling intake with $c = 1$ requires **Blanch-style cross-sheet batch checks** and **committed secret weight sketches** ($s = u^\top A$, costing $c(k+r)$ for a $rk/(r+k)$ saving independent of $c$).
 
 ---
 
@@ -63,4 +60,4 @@ Running `stories260K` ($T = 18$, 4,545 `LastPosition` matmul sheets) or `stories
 ## 7. Milli-Float Quantization vs. Ternary (`BitNet b1.58`) or `MXFP4` Models
 
 1. **Trusted offline quantization**: $\mathsf{com}(W)$ binds the milli-quantized integer checkpoint $\hat{W} = \operatorname{round}(1000 w)$, not the raw IEEE binary32 checkpoint bytes (`stories260K.bin`). Anyone can deterministically recompute $\mathsf{com}(W)$ from the `.bin` file to audit the coordinator's commitment, so this is reproducible, not secret—still, the boundary should be explicit.
-2. **Human multiplication tax**: Multiplying 2-to-3-digit weights (`median 24..103`) by 3-to-4-digit activations is doable by hand, whereas a native ternary **BitNet b1.58** model ($W_{i,j} \in \{-1, 0, +1\}$) or block-scaled **`MXFP4`** model turns every `8×16×8` tile from 1,024 multiplications into **pure signed addition and subtraction** on paper—cutting human worksheet time from ~60 minutes to <10 minutes.
+2. **Human multiplication tax**: Multiplying 2-to-3-digit weights (`median 24..103`) by 3-to-4-digit activations is doable by hand, whereas a native ternary **BitNet b1.58** model ($W_{i,j} \in \{-1, 0, +1\}$) or block-scaled **`MXFP4`** model replaces all 1,024 multiplications per `8×16×8` tile with **pure signed addition and subtraction** on paper (zero multiplications; actual human wall-clock speedup remains unmeasured until timed on a real person).

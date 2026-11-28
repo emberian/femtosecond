@@ -10,7 +10,7 @@ use crate::model::{
     div_round_euclid, div_round_i128, isqrt_u128, ExpPostcard, ModelConfig, QuantizedWeights,
     EXP_SCALE, SCALE, SCALE_SQ,
 };
-use crate::sha256::Transcript;
+use crate::transcript_hash::Transcript;
 use std::fmt::Write as _;
 
 pub const BM: usize = 8;
