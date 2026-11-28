@@ -33,3 +33,19 @@ Two sibling repositories in [`whatember`](https://github.com/emberian/whatember)
 
 - **[`zkml-research`](https://github.com/emberian/zkml-research)** (`docs/VERDICTS.md`, `docs/EXACT-RECOMPUTE.md`): establishes exact integer Transformer execution as the ground-truth spec (where float tolerances admit steered tokens), adopts `EinSumcheck` for un-repeated GQA and low-bit contractions, and prices fraction-tree LogUp-GKR (`D1b`) against hi-lo product `exp` tables (`Rank1ProdExp`), guiding both our backend choice in [`BACKEND.md`](BACKEND.md) and our machine-free LogUp-GKR lookup design.
 - **[`minidregg`](https://github.com/emberian/minidregg)** (`Selvage/AuditSampling.lean`, `Selvage/SumcheckRbr.lean`): formalizes `Selvage` commit-then-audit sampling over append-only commitments against post-close randomness beacons (instantiated in `src/intake.rs`'s `BulletinBoard`) and round-by-round sumcheck soundness.
+
+---
+
+## After the second wave (2026-11-28)
+
+Who wrote what, and how sure we are of it. "Seen" means a log, results file or committed artefact was checked when this section was written; everything else is reported by the supervising session.
+
+- **Intake and fidelity** (`INTAKE.md`, `src/intake.rs`, `src/bin/measure_fidelity.rs`, `examples/fidelity_and_critical_path.md`): GPT-6.2 Astra. The 184/185 and 101/103 top-1 figures and the 9 passing release tests are reported by the worker's log and summary; not rerun since.
+- **Incremental WHIR certificates** (`ACCUMULATOR.md`, `src/accumulator.rs`, `src/bin/femtosecond.rs`): GPT-6.2 Astra. The 37 ms / 184 ms verify times are the worker's measurements on a shared build host, reported by the session.
+- **Hand model** (`HAND_MODEL.md`, `src/hand_model.rs`, `src/bin/train_hand_model.rs`, `examples/hand_stories_model.json`): GPT-6.2 Astra. Seen: the 6.67 / 6.66 / 12.30 perplexity and 181/185 agreement tables in the training run's own results file match `HAND_MODEL.md`. The model is 98,816 parameters and loops after about 30 tokens of greedy generation.
+- **Paper interactive proof, Pass 1** (`HUMAN_VERIFIER.md`, `src/human_ip.rs`, `src/bin/human_verifier.rs`, `examples/stories260k_verifier_booklet.md`, `examples/stories260k_worked_verification.md`): GPT-6.2 Astra. It is sound (two blind reviews, by Devin and Claude Opus 5.5, found no forgery) but **not thin**: the verifier reads a first message that grows with the trace (39,072 column sums at two tokens) and re-executes the nonlinear arithmetic. The Devin review estimates that checking the two-token toy this way costs more than doing the forward pass. A zero-packet GKR Pass 2 over the hand model was designed by a Gemini 4 Carbon (High) subagent but no code was written before the supervising session stopped.
+- **Blind framing study** (`reviews/2026-11-28-gpt-6.2-astra-blind-framing.md`): GPT-6.2 Astra, given only Find 6 and `START.md`.
+- **Reviews** (`reviews/`): worker summaries for each lane are in `reviews/2026-11-28-gpt-6.2-astra-wave2-lane-summaries.md`.
+- Supervision, merges and the backend switch to `provekit-whir` + arkworks (`BACKEND.md`): Gemini 4 Carbon (High).
+
+No person has yet filled in or timed a worksheet; every cost in this repository is an operation count.
