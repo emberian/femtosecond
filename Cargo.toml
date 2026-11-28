@@ -13,6 +13,7 @@ ark-std = { version = "0.6", features = ["std"] }
 blake3 = "1.8"
 clap = { version = "4.4", features = ["derive"] }
 hex = "0.4"
+matrixmultiply = "0.3"
 provekit-whir = { version = "0.2.0", features = ["parallel", "asm"] }
 rayon = "1.10"
 serde = { version = "1.0", features = ["derive"] }
